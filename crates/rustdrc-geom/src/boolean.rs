@@ -1,0 +1,883 @@
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use num_rational::BigRational;
+use num_traits::{ToPrimitive, Zero};
+
+use crate::primitives::{big, cross, dot, ring_edges, signed_area2};
+use crate::{
+    BBox, DisjointSet, Edge, Error, Perimeter, Point, ResourceLimits, Result, Shape, SpatialIndex,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boolean {
+    Or,
+    And,
+    Not,
+    Xor,
+}
+
+impl Boolean {
+    fn apply(self, a: bool, b: bool) -> bool {
+        match self {
+            Self::Or => a || b,
+            Self::And => a && b,
+            Self::Not => a && !b,
+            Self::Xor => a != b,
+        }
+    }
+}
+
+/// A collection of shapes. Boolean operations return canonical disjoint
+/// interiors. Connected shells can meet at a single DBU vertex.
+#[derive(Clone, Debug, Default)]
+pub struct Region {
+    shapes: Vec<Shape>,
+    normalized: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Component {
+    pub parts: Vec<usize>,
+    pub bbox: BBox,
+    pub area2: i128,
+    pub perimeter: Perimeter,
+    pub holes: Vec<Vec<Point>>,
+}
+
+impl Region {
+    pub fn new(shapes: Vec<Shape>) -> Self {
+        Self {
+            shapes,
+            normalized: false,
+        }
+    }
+
+    fn from_normalized(shapes: Vec<Shape>) -> Self {
+        Self {
+            shapes,
+            normalized: true,
+        }
+    }
+
+    pub fn shapes(&self) -> &[Shape] {
+        &self.shapes
+    }
+    pub fn into_shapes(self) -> Vec<Shape> {
+        self.shapes
+    }
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+    pub fn bbox(&self) -> Option<BBox> {
+        self.shapes.iter().map(Shape::bbox).reduce(BBox::union)
+    }
+    pub fn area2(&self) -> i128 {
+        self.shapes.iter().map(Shape::area2).sum()
+    }
+
+    pub fn normalized(&self, limits: ResourceLimits) -> Result<Self> {
+        self.boolean(&Self::default(), Boolean::Or, limits)
+    }
+
+    pub fn boolean(&self, rhs: &Self, operation: Boolean, limits: ResourceLimits) -> Result<Self> {
+        if self.is_empty() && matches!(operation, Boolean::And | Boolean::Not)
+            || rhs.is_empty() && operation == Boolean::And
+        {
+            return Ok(Self::default());
+        }
+        if rhs.is_empty() && self.normalized && operation != Boolean::And {
+            limits.shapes(self.shapes.len())?;
+            limits.memory_for(self.shapes.len(), std::mem::size_of::<Shape>())?;
+            return Ok(self.clone());
+        }
+        if self.is_empty() && rhs.normalized && matches!(operation, Boolean::Or | Boolean::Xor) {
+            return rhs.normalized(limits);
+        }
+        let count = self.shapes.len() + rhs.shapes.len();
+        limits.memory_for(count, 240)?;
+        limits.shapes(count)?;
+        let all: Vec<_> = self
+            .shapes
+            .iter()
+            .map(|shape| (shape, 0))
+            .chain(rhs.shapes.iter().map(|shape| (shape, 1)))
+            .collect();
+        let mut output = Vec::new();
+        for group in groups(&all, 0, limits)?.chunk_by(|a, b| a.0 == b.0) {
+            if group.len() == 1 {
+                let (shape, side) = all[group[0].1];
+                if !operation.apply(side == 0, side == 1) {
+                    continue;
+                }
+                if shape.as_rect().is_some()
+                    || if side == 0 {
+                        self.normalized
+                    } else {
+                        rhs.normalized
+                    }
+                {
+                    output.push(shape.clone());
+                    continue;
+                }
+            }
+            let cluster: Vec<_> = group.iter().map(|&(_, i)| all[i]).collect();
+            if operation == Boolean::And && cluster.iter().all(|item| item.1 == cluster[0].1)
+                || operation == Boolean::Not && cluster.iter().all(|item| item.1 == 1)
+            {
+                continue;
+            }
+            let mut parts = if cluster.iter().all(|(shape, _)| shape.manhattan()) {
+                let strips = scan(&cluster, operation, limits)?;
+                trace(rectangle_edges(&strips), limits)?
+            } else {
+                trace(general_edges(&cluster, operation, limits)?, limits)?
+            };
+            limits.shapes(output.len() + parts.len())?;
+            output.append(&mut parts);
+        }
+        output.sort_unstable();
+        Ok(Self::from_normalized(output))
+    }
+
+    /// Disjoint rectangles of the exact orthogonal fill, in scanline order.
+    pub fn manhattan_rectangles(&self, limits: ResourceLimits) -> Result<Vec<BBox>> {
+        if !self.shapes.iter().all(Shape::manhattan) {
+            return Err(Error::new(
+                "geometry.not_manhattan",
+                "rectangle decomposition requires orthogonal edges",
+            ));
+        }
+        scan(
+            &self
+                .shapes
+                .iter()
+                .map(|shape| (shape, 0))
+                .collect::<Vec<_>>(),
+            Boolean::Or,
+            limits,
+        )
+    }
+
+    pub fn interacting(&self, rhs: &Self, limits: ResourceLimits) -> Result<Self> {
+        if self.is_empty() || rhs.is_empty() {
+            return Ok(Self::default());
+        }
+        limits.memory_for(self.shapes.len() + rhs.shapes.len(), 128)?;
+        let a = self.normalized(limits)?;
+        let b = rhs.normalized(limits)?;
+        let index = SpatialIndex::new(b.shapes.iter().map(Shape::bbox));
+        let output = a
+            .shapes
+            .into_iter()
+            .filter(|shape| index.any(shape.bbox(), |i| shape.touches(&b.shapes[i])))
+            .collect();
+        Ok(Self::from_normalized(output))
+    }
+
+    /// Minkowski dilation or erosion by an axis-aligned rectangle.
+    /// Mixed signs apply independent 1D operations in x, then y.
+    pub fn size(&self, dx: i64, dy: i64, limits: ResourceLimits) -> Result<Self> {
+        if self.is_empty() {
+            return Ok(Self::default());
+        }
+        if dx == 0 && dy == 0 {
+            return self.normalized(limits);
+        }
+        if dx >= 0 && dy >= 0 {
+            let mut swept = Vec::new();
+            for shape in &self.shapes {
+                if let Some(bbox) = shape.as_rect() {
+                    swept.push(Shape::rectangle(BBox {
+                        min: bbox.min.translated(-dx, -dy)?,
+                        max: bbox.max.translated(dx, dy)?,
+                    })?);
+                    continue;
+                }
+                swept.push(shape.clone());
+                limits.shapes(swept.len().saturating_add(shape.vertex_count()))?;
+                for edge in shape.edges() {
+                    let mut points = Vec::with_capacity(8);
+                    for p in [edge.start, edge.end] {
+                        for x in [-dx, dx] {
+                            for y in [-dy, dy] {
+                                points.push(p.translated(x, y)?);
+                            }
+                        }
+                    }
+                    let hull = convex_hull(points);
+                    if hull.len() >= 3 {
+                        swept.push(Shape::polygon(hull, Vec::new())?);
+                    }
+                }
+            }
+            return Self::new(swept).normalized(limits);
+        }
+        if dx <= 0 && dy <= 0 {
+            let x = dx
+                .checked_neg()
+                .ok_or_else(|| Error::new("geometry.coordinate_range", "size range"))?;
+            let y = dy
+                .checked_neg()
+                .ok_or_else(|| Error::new("geometry.coordinate_range", "size range"))?;
+            let bbox = self
+                .bbox()
+                .ok_or_else(|| Error::new("geometry.degenerate", "empty size input"))?;
+            let frame = Shape::rectangle(BBox {
+                min: bbox.min.translated(-x, -y)?,
+                max: bbox.max.translated(x, y)?,
+            })?;
+            let complement = Self::new(vec![frame]).boolean(self, Boolean::Not, limits)?;
+            return self.boolean(&complement.size(x, y, limits)?, Boolean::Not, limits);
+        }
+        self.size(dx, 0, limits)?.size(0, dy, limits)
+    }
+
+    /// Connected components of a normalized region, including point contacts.
+    pub fn component_labels(&self, limits: ResourceLimits) -> Result<Vec<usize>> {
+        let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
+        let groups = touching_groups(&all, true, limits)?;
+        let mut labels = vec![0; all.len()];
+        for (root, i) in groups {
+            labels[i] = root;
+        }
+        Ok(labels)
+    }
+
+    pub fn connected_components(&self, limits: ResourceLimits) -> Result<Vec<Component>> {
+        let normalized = self.normalized(limits)?;
+        normalized.components_on_normalized(limits)
+    }
+
+    /// Indices in the result refer to this pre-normalized region.
+    pub fn components_on_normalized(&self, limits: ResourceLimits) -> Result<Vec<Component>> {
+        let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
+        let groups = touching_groups(&all, true, limits)?;
+        let mut components = Vec::new();
+        for group in groups.chunk_by(|a, b| a.0 == b.0) {
+            let mut component = Component {
+                bbox: self.shapes[group[0].1].bbox(),
+                area2: 0,
+                perimeter: Perimeter::default(),
+                parts: Vec::new(),
+                holes: Vec::new(),
+            };
+            for &(_, i) in group {
+                let shape = &self.shapes[i];
+                component.parts.push(i);
+                component.bbox = component.bbox.union(shape.bbox());
+                component.area2 += shape.area2();
+                component.perimeter.add_shape(shape);
+                component.holes.extend(shape.holes().map(<[Point]>::to_vec));
+            }
+            components.push(component);
+        }
+        Ok(components)
+    }
+
+    /// Exact enclosed voids, including voids closed by a point contact.
+    /// Islands inside a void are removed from its filled area.
+    pub fn enclosed_holes(&self, limits: ResourceLimits) -> Result<Self> {
+        let Some(bbox) = self.bbox() else {
+            return Ok(Self::default());
+        };
+        let frame = Shape::rectangle(BBox {
+            min: bbox.min.translated(-1, -1)?,
+            max: bbox.max.translated(1, 1)?,
+        })?;
+        let complement = Self::new(vec![frame.clone()]).boolean(self, Boolean::Not, limits)?;
+        Ok(Self::new(
+            complement
+                .shapes
+                .into_iter()
+                .filter(|shape| shape.bbox() != frame.bbox())
+                .collect(),
+        ))
+    }
+}
+
+fn groups(
+    all: &[(&Shape, usize)],
+    halo: i64,
+    limits: ResourceLimits,
+) -> Result<Vec<(usize, usize)>> {
+    cluster(all, halo, false, limits)
+}
+
+fn touching_groups(
+    all: &[(&Shape, usize)],
+    exact: bool,
+    limits: ResourceLimits,
+) -> Result<Vec<(usize, usize)>> {
+    cluster(all, 0, exact, limits)
+}
+
+fn cluster(
+    all: &[(&Shape, usize)],
+    halo: i64,
+    exact: bool,
+    limits: ResourceLimits,
+) -> Result<Vec<(usize, usize)>> {
+    limits.memory_for(all.len(), 144)?;
+    let index = SpatialIndex::new(all.iter().map(|(shape, _)| shape.bbox()));
+    let mut components = DisjointSet::new(all.len());
+    let mut visits = 0usize;
+    for (i, (shape, _)) in all.iter().enumerate() {
+        index.visit(shape.bbox().expanded(halo, halo), |j| {
+            if j < i {
+                visits += 1;
+                // Bound dense coincident input before a quadratic scan dominates.
+                limits.memory_for(visits.div_ceil(16), 1)?;
+                if components.root(i) != components.root(j) && (!exact || shape.touches(all[j].0)) {
+                    components.union(i, j);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let mut ordered: Vec<_> = (0..all.len()).map(|i| (components.root(i), i)).collect();
+    ordered.sort_unstable();
+    Ok(ordered)
+}
+
+fn convex_hull(mut points: Vec<Point>) -> Vec<Point> {
+    points.sort_unstable();
+    points.dedup();
+    if points.len() <= 2 {
+        return points;
+    }
+    fn half(points: impl Iterator<Item = Point>) -> Vec<Point> {
+        let mut chain: Vec<Point> = Vec::new();
+        for p in points {
+            while let [.., a, b] = chain.as_slice() {
+                if cross(a.vector_to(*b), b.vector_to(p)) > 0 {
+                    break;
+                }
+                chain.pop();
+            }
+            chain.push(p);
+        }
+        chain.pop();
+        chain
+    }
+    let mut hull = half(points.iter().copied());
+    hull.extend(half(points.iter().rev().copied()));
+    hull
+}
+
+#[derive(Clone, Copy)]
+struct Event {
+    x: i64,
+    lo: i64,
+    hi: i64,
+    side: usize,
+    delta: i64,
+}
+
+fn scan(
+    input: &[(&Shape, usize)],
+    operation: Boolean,
+    limits: ResourceLimits,
+) -> Result<Vec<BBox>> {
+    let count = input.iter().map(|(shape, _)| shape.vertex_count()).sum();
+    limits.memory_for(count, 512)?;
+    let mut events = Vec::new();
+    let mut ys = Vec::new();
+    for &(shape, side) in input {
+        shape.visit_rings(|ring| {
+            for e in ring_edges(ring).filter(|e| e.vertical() && e.start != e.end) {
+                let bbox = e.bbox();
+                events.push(Event {
+                    x: e.start.x,
+                    lo: bbox.min.y,
+                    hi: bbox.max.y,
+                    side,
+                    delta: (e.start.y - e.end.y).signum(),
+                });
+                ys.extend([bbox.min.y, bbox.max.y]);
+            }
+        });
+    }
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    events.sort_unstable_by_key(|e| e.x);
+    let mut cover = Cover::new(ys.len() - 1);
+    let mut previous = BTreeMap::<(i64, i64), BBox>::new();
+    let mut slab = Vec::new();
+    let mut rectangles = Vec::new();
+    let mut slices = events.chunk_by(|a, b| a.x == b.x).peekable();
+    while let Some(events) = slices.next() {
+        for &e in events {
+            let lo = ys.partition_point(|y| *y < e.lo);
+            let hi = ys.partition_point(|y| *y < e.hi);
+            cover.update(1, 0, cover.len, lo..hi, e.side, e.delta);
+        }
+        let Some(next) = slices.peek() else {
+            break;
+        };
+        let (x, right) = (events[0].x, next[0].x);
+        cover.intervals(1, 0, cover.len, operation, &ys, &mut slab);
+        let mut current = BTreeMap::new();
+        for (lo, hi) in slab.drain(..) {
+            let mut rect = previous
+                .remove(&(lo, hi))
+                .unwrap_or_else(|| BBox::new(x, lo, right, hi));
+            rect.max.x = right;
+            current.insert((lo, hi), rect);
+        }
+        rectangles.extend(previous.into_values());
+        previous = current;
+        let generated = rectangles.len() + previous.len();
+        limits.shapes(generated)?;
+        limits.memory_for(generated, 480)?;
+    }
+    rectangles.extend(previous.into_values());
+    Ok(rectangles)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Coverage {
+    low: [i64; 2],
+    high: [i64; 2],
+    lazy: [i64; 2],
+}
+
+struct Cover {
+    tree: Vec<Coverage>,
+    len: usize,
+}
+
+impl Cover {
+    fn new(len: usize) -> Self {
+        Self {
+            tree: vec![Coverage::default(); 4 * len],
+            len,
+        }
+    }
+
+    fn add(&mut self, node: usize, side: usize, delta: i64) {
+        let entry = &mut self.tree[node];
+        entry.low[side] += delta;
+        entry.high[side] += delta;
+        entry.lazy[side] += delta;
+    }
+
+    fn push(&mut self, node: usize) {
+        let lazy = std::mem::take(&mut self.tree[node].lazy);
+        for (side, delta) in lazy.into_iter().enumerate() {
+            if delta != 0 {
+                self.add(node * 2, side, delta);
+                self.add(node * 2 + 1, side, delta);
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        range: std::ops::Range<usize>,
+        side: usize,
+        delta: i64,
+    ) {
+        if range.start >= hi || range.end <= lo {
+            return;
+        }
+        if range.start <= lo && hi <= range.end {
+            self.add(node, side, delta);
+            return;
+        }
+        self.push(node);
+        let mid = (lo + hi) / 2;
+        self.update(2 * node, lo, mid, range.clone(), side, delta);
+        self.update(2 * node + 1, mid, hi, range, side, delta);
+        self.tree[node].low[side] =
+            self.tree[2 * node].low[side].min(self.tree[2 * node + 1].low[side]);
+        self.tree[node].high[side] =
+            self.tree[2 * node].high[side].max(self.tree[2 * node + 1].high[side]);
+    }
+
+    fn intervals(
+        &mut self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        op: Boolean,
+        ys: &[i64],
+        output: &mut Vec<(i64, i64)>,
+    ) {
+        let state = |side: usize| {
+            let e = &self.tree[node];
+            if e.low[side] > 0 {
+                &[true][..]
+            } else if e.high[side] <= 0 {
+                &[false][..]
+            } else {
+                &[false, true][..]
+            }
+        };
+        let (a, b) = (state(0), state(1));
+        let (mut some, mut all) = (false, true);
+        for &a in a {
+            for &b in b {
+                let fill = op.apply(a, b);
+                some |= fill;
+                all &= fill;
+            }
+        }
+        if all {
+            if let Some(last) = output.last_mut().filter(|last| last.1 == ys[lo]) {
+                last.1 = ys[hi];
+            } else {
+                output.push((ys[lo], ys[hi]));
+            }
+        } else if some {
+            self.push(node);
+            let mid = (lo + hi) / 2;
+            self.intervals(node * 2, lo, mid, op, ys, output);
+            self.intervals(node * 2 + 1, mid, hi, op, ys, output);
+        }
+    }
+}
+
+fn rectangle_edges(strips: &[BBox]) -> Vec<Edge> {
+    let mut events: Vec<_> = strips
+        .iter()
+        .flat_map(|b| {
+            let (x, y, r, t) = (b.min.x, b.min.y, b.max.x, b.max.y);
+            [
+                (false, y, x, 1),
+                (false, y, r, -1),
+                (false, t, x, -1),
+                (false, t, r, 1),
+                (true, x, y, -1),
+                (true, x, t, 1),
+                (true, r, y, 1),
+                (true, r, t, -1),
+            ]
+        })
+        .collect();
+    events.sort_unstable();
+    let mut edges = Vec::new();
+    for line in events.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let (vertical, fixed, mut start, _) = line[0];
+        let mut count = 0i64;
+        for at in line.chunk_by(|a, b| a.2 == b.2) {
+            let p = at[0].2;
+            let next = count + at.iter().map(|e| i64::from(e.3)).sum::<i64>();
+            if count.signum() != next.signum() {
+                if count != 0 {
+                    let point = |v| {
+                        if vertical {
+                            Point::new(fixed, v)
+                        } else {
+                            Point::new(v, fixed)
+                        }
+                    };
+                    let (a, b) = (point(start), point(p));
+                    edges.push(if count > 0 {
+                        Edge::new(a, b)
+                    } else {
+                        Edge::new(b, a)
+                    });
+                }
+                start = p;
+            }
+            count = next;
+        }
+    }
+    edges
+}
+
+type QPoint = (BigRational, BigRational);
+
+fn general_edges(
+    input: &[(&Shape, usize)],
+    operation: Boolean,
+    limits: ResourceLimits,
+) -> Result<Vec<Edge>> {
+    let n: usize = input.iter().map(|(shape, _)| shape.vertex_count()).sum();
+    limits.memory_for(n, 640)?;
+    let edges: Vec<_> = input
+        .iter()
+        .flat_map(|(shape, side)| shape.edges().into_iter().map(|edge| (edge, *side)))
+        .collect();
+    let index = SpatialIndex::new(edges.iter().map(|(edge, _)| edge.bbox()));
+    let mut fragments = BTreeMap::new();
+    let mut work = 0usize;
+    let work_limit = limits.max_memory_bytes / 8;
+    for (i, &(edge, _)) in edges.iter().enumerate() {
+        let mut ts = BTreeSet::from([big(0), big(1)]);
+        index.visit(edge.bbox(), |j| {
+            if i != j {
+                work += 1;
+                if work > work_limit {
+                    return Err(Error::limit("limit.geometry_work", work, work_limit));
+                }
+                split_at(edge, edges[j].0, &mut ts);
+                limits.memory_for(ts.len(), 400)?;
+            }
+            Ok(())
+        })?;
+        let points: Vec<_> = ts.into_iter().map(|t| at(edge, &t)).collect();
+        for pair in points.windows(2) {
+            let (mut a, mut b) = (&pair[0], &pair[1]);
+            if a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            fragments.entry((a.clone(), b.clone())).or_insert_with(|| {
+                let (dx, dy) = edge.vector();
+                if edge.start < edge.end {
+                    (-dy, dx)
+                } else {
+                    (dy, -dx)
+                }
+            });
+            limits.memory_for(fragments.len(), 640)?;
+        }
+    }
+    let mut boundary = Vec::new();
+    for ((a, b), normal) in fragments {
+        work = work.saturating_add(edges.len());
+        if work > work_limit {
+            return Err(Error::limit("limit.geometry_work", work, work_limit));
+        }
+        let mid = ((&a.0 + &b.0) / big(2), (&a.1 + &b.1) / big(2));
+        let filled = |normal| {
+            let mut wind = [0i64; 2];
+            for &(e, side) in &edges {
+                wind[side] += symbolic_winding(e, &mid, normal);
+            }
+            operation.apply(wind[0] > 0, wind[1] > 0)
+        };
+        let left = filled(normal);
+        let right = filled((-normal.0, -normal.1));
+        if left != right {
+            let a = lattice_point(&a)?;
+            let b = lattice_point(&b)?;
+            boundary.push(if left {
+                Edge::new(a, b)
+            } else {
+                Edge::new(b, a)
+            });
+        }
+    }
+    Ok(boundary)
+}
+
+fn split_at(edge: Edge, other: Edge, splits: &mut BTreeSet<BigRational>) {
+    let r = edge.vector();
+    let s = other.vector();
+    let q = edge.start.vector_to(other.start);
+    let den = cross(r, s);
+    if den != 0 {
+        let t = num_rational::Ratio::new(cross(q, s), den);
+        let u = num_rational::Ratio::new(cross(q, r), den);
+        if (0..=*t.denom()).contains(t.numer()) && (0..=*u.denom()).contains(u.numer()) {
+            splits.insert(BigRational::new((*t.numer()).into(), (*t.denom()).into()));
+        }
+    } else if cross(q, r) == 0 {
+        for point in [other.start, other.end] {
+            if edge.bbox().contains(BBox::from_points(point, point)) {
+                let v = edge.start.vector_to(point);
+                splits.insert(if r.0 != 0 {
+                    big(v.0) / big(r.0)
+                } else {
+                    big(v.1) / big(r.1)
+                });
+            }
+        }
+    }
+}
+
+fn at(edge: Edge, t: &BigRational) -> QPoint {
+    let (dx, dy) = edge.vector();
+    (
+        big(edge.start.x) + t * big(dx),
+        big(edge.start.y) + t * big(dy),
+    )
+}
+
+fn symbolic_winding(edge: Edge, mid: &QPoint, normal: (i128, i128)) -> i64 {
+    let inf = |value: &BigRational, delta: i128| {
+        value.cmp(&BigRational::zero()).then_with(|| delta.cmp(&0))
+    };
+    let dy_a = &mid.1 - big(edge.start.y);
+    let above_a = inf(&dy_a, normal.1) != Ordering::Less;
+    let above_b = inf(&(&mid.1 - big(edge.end.y)), normal.1) != Ordering::Less;
+    if above_a == above_b {
+        return 0;
+    }
+    let dx_a = &mid.0 - big(edge.start.x);
+    let v = edge.vector();
+    let side = inf(&(big(v.0) * dy_a - big(v.1) * dx_a), cross(v, normal));
+    if above_a && side == Ordering::Greater {
+        1
+    } else if above_b && side == Ordering::Less {
+        -1
+    } else {
+        0
+    }
+}
+
+fn lattice_point(p: &QPoint) -> Result<Point> {
+    if p.0.is_integer()
+        && p.1.is_integer()
+        && let (Some(x), Some(y)) = (p.0.to_integer().to_i64(), p.1.to_integer().to_i64())
+    {
+        return Point::new(x, y).checked();
+    }
+    Err(Error::new(
+        "geometry.non_integral_vertex",
+        format!("Boolean result intersects at ({}, {}) DBU", p.0, p.1),
+    ))
+}
+
+fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
+    limits.memory_for(edges.len(), 240)?;
+    edges.sort_unstable();
+    let mut used = vec![false; edges.len()];
+    let mut shells = Vec::new();
+    let mut holes = Vec::new();
+    for i in 0..edges.len() {
+        if used[i] {
+            continue;
+        }
+        let mut ring = Vec::new();
+        let mut current = i;
+        loop {
+            let edge = edges[current];
+            used[current] = true;
+            ring.push(edge.start);
+            let lo = edges.partition_point(|e| e.start < edge.end);
+            let hi = edges.partition_point(|e| e.start <= edge.end);
+            let next = (lo..hi)
+                .filter(|&j| !used[j] || j == i)
+                .max_by(|&a, &b| turn_cmp(edge, edges[a], edges[b]))
+                .ok_or_else(|| {
+                    Error::new(
+                        "geometry.open_boundary",
+                        "Boolean sweep produced an open boundary",
+                    )
+                })?;
+            if next == i {
+                break;
+            }
+            current = next;
+        }
+        let ring = simplify(ring);
+        if signed_area2(&ring) > 0 {
+            shells.push((Shape::polygon(ring, Vec::new())?, Vec::new()));
+        } else if signed_area2(&ring) < 0 {
+            holes.push(ring);
+        }
+    }
+    let index = SpatialIndex::new(shells.iter().map(|(shape, _)| shape.bbox()));
+    for hole in holes {
+        let bbox = BBox::bounds(hole.iter().copied())
+            .ok_or_else(|| Error::new("geometry.open_boundary", "empty hole boundary"))?;
+        let mut owner = None;
+        let edge = Edge::new(hole[0], hole[1]);
+        let x = i128::from(edge.start.x) + i128::from(edge.end.x);
+        let y = i128::from(edge.start.y) + i128::from(edge.end.y);
+        index.visit(bbox, |i| {
+            let (shape, _) = &shells[i];
+            if shape.bbox().contains(bbox)
+                && shape.contains_twice(x, y)
+                && owner.is_none_or(|j: usize| shape.area2() < shells[j].0.area2())
+            {
+                owner = Some(i);
+            }
+            Ok(())
+        })?;
+        let owner = owner.ok_or_else(|| {
+            Error::new(
+                "geometry.orphan_hole",
+                "could not locate hole within a polygon shell",
+            )
+        })?;
+        shells[owner].1.push(hole);
+    }
+    shells
+        .into_iter()
+        .map(|(shape, holes)| {
+            if holes.is_empty() {
+                Ok(shape)
+            } else {
+                let mut outline = Vec::new();
+                shape.visit_rings(|ring| outline.extend_from_slice(ring));
+                Shape::polygon(outline, holes)
+            }
+        })
+        .collect()
+}
+
+fn turn_cmp(incoming: Edge, a: Edge, b: Edge) -> Ordering {
+    let v = incoming.vector();
+    let half = |e: Edge| {
+        let cr = cross(v, e.vector());
+        cr > 0 || cr == 0 && dot(v, e.vector()) < 0
+    };
+    half(a)
+        .cmp(&half(b))
+        .then_with(|| cross(a.vector(), b.vector()).cmp(&0).reverse())
+}
+
+fn simplify(ring: Vec<Point>) -> Vec<Point> {
+    let n = ring.len();
+    (0..n)
+        .filter_map(|i| {
+            let a = ring[(i + n - 1) % n].vector_to(ring[i]);
+            let b = ring[i].vector_to(ring[(i + 1) % n]);
+            (cross(a, b) != 0 || dot(a, b) < 0).then_some(ring[i])
+        })
+        .collect()
+}
+
+/// Integrate the exact rational area in a window without publishing any
+/// non-integral intersection vertices. Signed ring clipping handles holes.
+pub(crate) fn clipped_area(shapes: &[Shape], bbox: BBox) -> BigRational {
+    let mut sum = BigRational::zero();
+    for shape in shapes {
+        shape.visit_rings(|ring| {
+            let mut points: Vec<_> = ring.iter().map(|p| [big(p.x), big(p.y)]).collect();
+            for (axis, bound, greater) in [
+                (0, bbox.min.x, true),
+                (0, bbox.max.x, false),
+                (1, bbox.min.y, true),
+                (1, bbox.max.y, false),
+            ] {
+                let boundary = big(bound);
+                let mut output = Vec::new();
+                for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                    let inside = |p: &[BigRational; 2]| {
+                        if greater {
+                            p[axis] >= boundary
+                        } else {
+                            p[axis] <= boundary
+                        }
+                    };
+                    if inside(a) {
+                        output.push(a.clone());
+                    }
+                    if inside(a) != inside(b) {
+                        let t = (&boundary - &a[axis]) / (&b[axis] - &a[axis]);
+                        let mut p = a.clone();
+                        p[axis] = boundary.clone();
+                        p[1 - axis] += t * (&b[1 - axis] - &a[1 - axis]);
+                        output.push(p);
+                    }
+                }
+                points = output;
+            }
+            for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                sum += &a[0] * &b[1] - &a[1] * &b[0];
+            }
+        });
+    }
+    sum / big(2)
+}

@@ -1,0 +1,39 @@
+[package]
+name = "rustdrc-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "rustdrc"
+path = "src/main.rs"
+
+[[test]]
+name = "mutants_100"
+path = "../../tests/mutants_100.rs"
+
+[[test]]
+name = "oracle_speed"
+path = "../../tests/oracle_speed.rs"
+
+[[test]]
+name = "scale_determinism"
+path = "../../tests/scale_determinism.rs"
+
+[dependencies]
+rustdrc-geom.workspace = true
+rustdrc-rules.workspace = true
+rustdrc-hier.workspace = true
+rustdrc-antenna.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+tempfile.workspace = true
+rustlayout-core = { path = "../../../RustLayout/crates/rustlayout-core" }
+
+[dev-dependencies]
+regex.workspace = true
+sha2.workspace = true

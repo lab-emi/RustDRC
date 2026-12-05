@@ -1,0 +1,15 @@
+[package]
+name = "rustdrc-hier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rustdrc-geom.workspace = true
+rustdrc-rules.workspace = true
+rayon.workspace = true
+rustlayout-core = { path = "../../../RustLayout/crates/rustlayout-core" }
+rustlayout-gds = { path = "../../../RustLayout/crates/rustlayout-gds" }
+num-rational.workspace = true
