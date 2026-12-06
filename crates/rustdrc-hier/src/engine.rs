@@ -4,11 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use num_rational::BigRational;
 use rayon::prelude::*;
 use rustdrc_geom::{
-    BBox, DensityWindow, DisjointSet, Error, Finding, Point, Region, ResourceLimits, Result,
-    SameNetMode, Shape, SpatialIndex, check_density, check_enclosure, check_eol_enclosure,
-    check_eol_spacing_with_run, check_latchup, check_min_area, check_min_hole_area,
-    check_min_spacing, check_min_width, check_notch, check_off_grid, check_spacing_with_labels,
-    check_two_layer_spacing_filtered, check_wide_metal_spacing,
+    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, Point, Region,
+    ResourceLimits, Result, SameNetMode, Shape, SpatialIndex, check_density_with_device,
+    check_enclosure, check_eol_enclosure, check_eol_spacing_with_run, check_latchup,
+    check_min_area, check_min_hole_area, check_min_spacing, check_min_width, check_notch,
+    check_off_grid, check_spacing_with_labels, check_two_layer_spacing_filtered,
+    check_wide_metal_spacing,
 };
 use rustdrc_rules::{Check, Deck, Suite};
 use rustlayout_core::LayerKey;
@@ -34,6 +35,30 @@ pub fn local_checks(
     tile_dbu: i64,
     limits: ResourceLimits,
 ) -> Result<Vec<RuleFinding>> {
+    local_checks_with_device(
+        layout,
+        deck,
+        suite,
+        flat,
+        tile_dbu,
+        limits,
+        DeviceChoice::Cpu,
+    )
+    .map(|(findings, _)| findings)
+}
+
+/// Runs selected geometric rules with explicit accelerator selection (`cpu`, `gpu`, `auto`,
+/// `metal`, `cuda`) for sliding-window density checks, returning findings and the resolved
+/// accelerator decision when density rules executed.
+pub fn local_checks_with_device(
+    layout: &Layout,
+    deck: &Deck,
+    suite: Suite,
+    flat: bool,
+    tile_dbu: i64,
+    limits: ResourceLimits,
+    device: DeviceChoice,
+) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
     if tile_dbu <= 0 {
         return Err(Error::new("engine.tile_size", "tile size must be positive"));
     }
@@ -45,9 +70,20 @@ pub fn local_checks(
     let main = rules(Suite::Main);
     let global = rules(Suite::Density) || rules(Suite::Latchup);
     let mut findings = Vec::new();
+    let mut decision = None;
     if flat && (main || global) {
         let masks = layout.flatten(limits)?;
-        findings = evaluate(deck, &masks, layout.units, suite, layout.chip_bbox, limits)?;
+        let (found, dec) = evaluate(
+            deck,
+            &masks,
+            layout.units,
+            suite,
+            layout.chip_bbox,
+            limits,
+            device,
+        )?;
+        findings = found;
+        decision = dec;
     } else {
         if main {
             findings = Hierarchy {
@@ -66,13 +102,26 @@ pub fn local_checks(
                 .into_iter()
                 .filter(|s| rules(*s))
             {
-                let found = evaluate(deck, &masks, layout.units, target, layout.chip_bbox, limits)?;
+                let (found, dec) = evaluate(
+                    deck,
+                    &masks,
+                    layout.units,
+                    target,
+                    layout.chip_bbox,
+                    limits,
+                    device,
+                )?;
+                if let Some(d) = dec
+                    && (decision.is_none() || d.uses_gpu())
+                {
+                    decision = Some(d);
+                }
                 extend_findings(&mut findings, found, limits)?;
             }
         }
     }
     canonical(&mut findings, limits)?;
-    Ok(findings)
+    Ok((findings, decision))
 }
 
 fn canonical(items: &mut Vec<RuleFinding>, limits: ResourceLimits) -> Result<()> {
@@ -304,13 +353,14 @@ impl Hierarchy<'_> {
                     max_memory_bytes: memory,
                     ..self.limits
                 };
-                let mut findings = evaluate(
+                let (mut findings, _) = evaluate(
                     self.deck,
                     &masks,
                     self.layout.units,
                     Suite::Main,
                     None,
                     task_limits,
+                    DeviceChoice::Cpu,
                 )?;
                 canonical(&mut findings, self.limits)?;
                 let n = count.fetch_add(findings.len(), Ordering::Relaxed) + findings.len();
@@ -354,8 +404,10 @@ fn evaluate(
     suite: Suite,
     bbox: Option<BBox>,
     limits: ResourceLimits,
-) -> Result<Vec<RuleFinding>> {
+    device: DeviceChoice,
+) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
     let mut results = Vec::new();
+    let mut decision: Option<DeviceDecision> = None;
     let mut layers = Layers::new(deck, masks, units, limits);
     for (index, rule) in deck
         .rules
@@ -510,7 +562,7 @@ fn evaluate(
                 if whole.into_iter().any(|d| d == 0) {
                     continue;
                 }
-                check_density(
+                let (found, dec) = check_density_with_device(
                     layers.get(layer)?.as_ref(),
                     bbox,
                     DensityWindow {
@@ -520,7 +572,12 @@ fn evaluate(
                         max_ppm: *max_ppm,
                     },
                     limits,
-                )?
+                    device,
+                )?;
+                if decision.is_none() || dec.uses_gpu() {
+                    decision = Some(dec);
+                }
+                found
             }
             Check::Latchup {
                 active,
@@ -549,7 +606,7 @@ fn evaluate(
         found.dedup();
         extend_findings(&mut results, found, limits)?;
     }
-    Ok(results)
+    Ok((results, decision))
 }
 
 fn net_labels(

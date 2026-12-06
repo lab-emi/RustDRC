@@ -461,6 +461,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
+name = "rustc-hash"
+version = "2.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94300abf3f1ae2e2b8ffb7b58043de3d399c73fa6f4b73826402a5c457614dbe"
+
+[[package]]
 name = "rustdrc-antenna"
 version = "0.1.0"
 dependencies = [
@@ -482,6 +488,7 @@ dependencies = [
  "rustdrc-geom",
  "rustdrc-hier",
  "rustdrc-rules",
+ "rusteda-compute",
  "rustlayout-core",
  "serde",
  "serde_json",
@@ -496,6 +503,8 @@ dependencies = [
  "num-bigint",
  "num-rational",
  "num-traits",
+ "rayon",
+ "rusteda-compute",
  "serde",
  "thiserror",
 ]
@@ -508,6 +517,7 @@ dependencies = [
  "rayon",
  "rustdrc-geom",
  "rustdrc-rules",
+ "rusteda-compute",
  "rustlayout-core",
  "rustlayout-gds",
 ]
@@ -520,6 +530,25 @@ dependencies = [
  "rustdrc-geom",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "rusteda-compute"
+version = "0.1.0"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=0871415cc674a65052f7ef5f52589fff023c9034#0871415cc674a65052f7ef5f52589fff023c9034"
+dependencies = [
+ "bytemuck",
+ "rayon",
+ "rusteda-core",
+]
+
+[[package]]
+name = "rusteda-core"
+version = "0.1.0"
+source = "git+https://github.com/lab-emi/RustEDA-Common.git?rev=0871415cc674a65052f7ef5f52589fff023c9034#0871415cc674a65052f7ef5f52589fff023c9034"
+dependencies = [
+ "bytemuck",
+ "rustc-hash",
 ]
 
 [[package]]

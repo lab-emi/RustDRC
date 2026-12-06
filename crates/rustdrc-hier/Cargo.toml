@@ -10,6 +10,7 @@ publish.workspace = true
 rustdrc-geom.workspace = true
 rustdrc-rules.workspace = true
 rayon.workspace = true
+rusteda-compute.workspace = true
 rustlayout-core = { path = "../../../RustLayout/crates/rustlayout-core" }
 rustlayout-gds = { path = "../../../RustLayout/crates/rustlayout-gds" }
 num-rational.workspace = true

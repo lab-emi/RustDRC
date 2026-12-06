@@ -150,6 +150,42 @@ fn density_prefix_agrees_with_direct_intersection() {
         crate::density::window_areas(&artwork, &windows, LIMITS).unwrap(),
         direct
     );
+
+    // Parallel Rayon CPU chunks must be bit-exact with single-threaded sweep.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    let parallel = pool
+        .install(|| crate::density::window_areas(&artwork, &windows, LIMITS))
+        .unwrap();
+    assert_eq!(parallel, direct);
+
+    // Metal GPU exact u64 kernel must be bit-identical to CPU i128 sweep.
+    #[cfg(target_os = "macos")]
+    {
+        let (gpu, decision) =
+            window_areas_with_device(&artwork, &windows, LIMITS, DeviceChoice::Gpu).unwrap();
+        assert!(decision.uses_gpu(), "expected Metal GPU: {decision:?}");
+        assert_eq!(gpu, direct);
+    }
+
+    // Coordinates whose summed area overflows u64 must cleanly fall back to exact i128 CPU.
+    let huge = [
+        BBox::new(0, 0, 5_000_000_000, 5_000_000_000),
+        BBox::new(5_000_000_000, 0, 10_000_000_000, 5_000_000_000),
+    ];
+    let huge_win = [BBox::new(0, 0, 10_000_000_000, 5_000_000_000)];
+    let expected_huge = vec![50_000_000_000_000_000_000i128];
+    let (got_cpu, _) =
+        window_areas_with_device(&huge, &huge_win, LIMITS, DeviceChoice::Cpu).unwrap();
+    assert_eq!(got_cpu, expected_huge);
+    #[cfg(target_os = "macos")]
+    {
+        let (got_gpu_fallback, _) =
+            window_areas_with_device(&huge, &huge_win, LIMITS, DeviceChoice::Gpu).unwrap();
+        assert_eq!(got_gpu_fallback, expected_huge);
+    }
 }
 
 #[test]

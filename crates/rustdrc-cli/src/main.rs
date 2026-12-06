@@ -9,18 +9,86 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rustdrc_geom::{Error, ResourceLimits, Result};
-use rustdrc_hier::{Layout, local_checks};
+use rustdrc_hier::{Layout, local_checks_with_device};
 use rustdrc_rules::{Deck, Pdk, Suite, importer};
+use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
 
 use crate::report::{Artifacts, Report};
+
+const AFTER_HELP: &str = "\
+Getting Started:
+  # Run main geometric DRC rules on a GDSII or OASIS layout:
+  rustdrc check --layout chip.gds --pdk ihp-sg13g2 --threads 0
+
+  # Run sliding-window metal density checks on Apple Metal GPU (or auto) with JSON report:
+  rustdrc check --layout chip.oas --pdk sky130 --suite density --device auto --format json --verbose
+
+  # Export KLayout .lyrdb and RustLayout overlay markers:
+  rustdrc check --gds chip.gds --pdk gf180 --suite all --out-rdb drc.lyrdb --out-overlay drc.overlay.json
+
+  # Import a KLayout .drc or Magic .tech deck into rustdrc.deck.v1 JSON:
+  rustdrc import-deck --klayout-drc deck.drc --out deck.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliDevice {
+    Cpu,
+    Gpu,
+    Auto,
+    Metal,
+    Cuda,
+}
+
+impl From<CliDevice> for DeviceChoice {
+    fn from(value: CliDevice) -> Self {
+        match value {
+            CliDevice::Cpu => Self::Cpu,
+            CliDevice::Gpu => Self::Gpu,
+            CliDevice::Auto => Self::Auto,
+            CliDevice::Metal => Self::Metal,
+            CliDevice::Cuda => Self::Cuda,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
 
 #[derive(Parser)]
 #[command(
     name = "rustdrc",
     version,
-    about = "Exact integer-DBU layout rule and process antenna checks"
+    about = "Exact integer-DBU layout rule and process antenna checks",
+    after_help = AFTER_HELP
 )]
 struct Cli {
+    /// Compute accelerator (`cpu`, `gpu`, `auto`, `metal`, `cuda`; reads `$RUSTEDA_DEVICE` when omitted).
+    #[arg(long, value_enum, global = true)]
+    device: Option<CliDevice>,
+
+    /// Output format (`text` or `json`).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text, global = true)]
+    format: OutputFormat,
+
+    /// Emit structured JSON output (alias for `--format json`).
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Number of Rayon worker threads (`0` = all logical CPUs, default: 0).
+    #[arg(long, global = true, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=256))]
+    threads: u16,
+
+    /// Suppress non-essential status output.
+    #[arg(short, long, global = true)]
+    quiet: bool,
+
+    /// Print verbose diagnostics (including accelerator selection) to stderr.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -33,23 +101,14 @@ enum Command {
     ImportDeck(ImportArgs),
 }
 
-#[derive(clap::ValueEnum, Clone, Copy)]
-enum Platform {
-    #[value(name = "ihp-sg13g2")]
-    IhpSg13g2,
-    #[value(name = "sky130A")]
-    Sky130A,
-    #[value(name = "gf180mcuD")]
-    Gf180mcuD,
-}
-
-impl From<Platform> for Pdk {
-    fn from(p: Platform) -> Self {
-        match p {
-            Platform::IhpSg13g2 => Self::IhpSg13g2,
-            Platform::Sky130A => Self::Sky130A,
-            Platform::Gf180mcuD => Self::Gf180mcuD,
-        }
+fn parse_pdk(raw: &str) -> std::result::Result<Pdk, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ihp" | "ihp-sg13g2" | "ihp_sg13g2" | "sg13g2" => Ok(Pdk::IhpSg13g2),
+        "sky130" | "sky130a" => Ok(Pdk::Sky130A),
+        "gf180" | "gf180mcu" | "gf180mcud" | "gf180mcu-d" => Ok(Pdk::Gf180mcuD),
+        _ => Err(format!(
+            "unsupported PDK '{raw}' (expected ihp-sg13g2, sky130A, or gf180mcuD)"
+        )),
     }
 }
 
@@ -76,24 +135,22 @@ impl From<RuleSuite> for Suite {
 
 #[derive(Args)]
 struct CheckArgs {
-    #[arg(long)]
+    /// Input GDSII or OASIS layout file.
+    #[arg(long, visible_alias = "layout")]
     gds: PathBuf,
-    #[arg(long, value_enum)]
-    pdk: Platform,
+    /// Target PDK (`ihp-sg13g2`, `sky130A`, `gf180mcuD`; accepts aliases such as `ihp`, `sky130`, `gf180`).
+    #[arg(long, value_parser = parse_pdk)]
+    pdk: Pdk,
     #[arg(long)]
     deck: Option<PathBuf>,
     #[arg(long)]
     top: Option<String>,
     #[arg(long, value_enum, default_value = "main")]
     suite: RuleSuite,
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=64))]
-    threads: u16,
     #[arg(long)]
     flat: bool,
     #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(i64).range(1..))]
     tile_dbu: i64,
-    #[arg(long)]
-    json: bool,
     #[arg(long)]
     timing: bool,
     #[arg(long)]
@@ -150,6 +207,24 @@ struct ImportArgs {
     out: PathBuf,
 }
 
+struct GlobalOpts {
+    device: DeviceChoice,
+    json: bool,
+    threads: usize,
+    quiet: bool,
+    verbose: bool,
+}
+
+fn resolve_threads(raw: u16) -> usize {
+    if raw == 0 {
+        std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+    } else {
+        usize::from(raw)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -159,9 +234,16 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
+    let opts = GlobalOpts {
+        device: DeviceChoice::resolve_cli(cli.device.map(DeviceChoice::from)),
+        json: cli.json || cli.format == OutputFormat::Json,
+        threads: resolve_threads(cli.threads),
+        quiet: cli.quiet,
+        verbose: cli.verbose && !cli.quiet,
+    };
     let code = match cli.command {
-        Command::Check(args) => run_check(args),
-        Command::ImportDeck(args) => match import_deck(args) {
+        Command::Check(args) => run_check(args, &opts),
+        Command::ImportDeck(args) => match import_deck(args, &opts) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("{error}");
@@ -172,19 +254,25 @@ fn main() -> ExitCode {
     ExitCode::from(code)
 }
 
-fn run_check(args: CheckArgs) -> u8 {
-    let pdk = args.pdk.into();
+fn run_check(args: CheckArgs, opts: &GlobalOpts) -> u8 {
+    let pdk = args.pdk;
     let suite = args.suite.into();
     let start = Instant::now();
-    let mut report = match check(&args, pdk, suite) {
-        Ok(report) => report,
-        Err(error) => Report::unverified(pdk, suite, error),
+    let (mut report, decision) = match check(&args, pdk, suite, opts) {
+        Ok((report, decision)) => (report, Some(decision)),
+        Err(error) => (Report::unverified(pdk, suite, error), None),
     };
+    if let Some(decision) = &decision {
+        report.device = Some(decision.selected.name());
+        if opts.verbose {
+            eprintln!("[rustdrc] {}", decision.summary_line());
+        }
+    }
     if args.timing {
         report.wall_ms = Some(start.elapsed().as_millis());
     }
     let code = report.exit_code();
-    if args.json {
+    if opts.json {
         let mut output = BufWriter::new(std::io::stdout().lock());
         if let Err(error) = serde_json::to_writer(&mut output, &report)
             .map_err(std::io::Error::other)
@@ -195,27 +283,34 @@ fn run_check(args: CheckArgs) -> u8 {
             return 2;
         }
     } else {
-        println!(
-            "{} {} {:?} ({} violations)",
-            report.pdk.name(),
-            report.status,
-            report.suite,
-            report.violations.len()
-        );
         if let Some(error) = &report.diagnostic {
             eprintln!("{}: {}", error.code, error.message);
         }
-        for (rule, count) in &report.rule_counts {
-            println!("{rule} {count}");
-        }
-        if let Some(wall) = report.wall_ms {
-            println!("wall_ms {wall}");
+        if !opts.quiet {
+            println!(
+                "{} {} {:?} ({} violations)",
+                report.pdk.name(),
+                report.status,
+                report.suite,
+                report.violations.len()
+            );
+            for (rule, count) in &report.rule_counts {
+                println!("{rule} {count}");
+            }
+            if let Some(wall) = report.wall_ms {
+                println!("wall_ms {wall}");
+            }
         }
     }
     code
 }
 
-fn check(args: &CheckArgs, pdk: Pdk, suite: Suite) -> Result<Report> {
+fn check(
+    args: &CheckArgs,
+    pdk: Pdk,
+    suite: Suite,
+    opts: &GlobalOpts,
+) -> Result<(Report, DeviceDecision)> {
     let limits = args.limits.limits();
     let deck = if let Some(path) = &args.deck {
         Deck::from_json(&bounded_read(path, limits)?)?
@@ -245,12 +340,20 @@ fn check(args: &CheckArgs, pdk: Pdk, suite: Suite) -> Result<Report> {
         ));
     }
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(usize::from(args.threads))
+        .num_threads(opts.threads)
         .build()
         .map_err(|e| Error::new("engine.thread_pool", e.to_string()))?;
-    let (layout, findings) = pool.install(|| -> Result<_> {
+    let (layout, findings, density_decision) = pool.install(|| -> Result<_> {
         let layout = Layout::open(&args.gds, &deck, suite, args.top.as_deref(), limits)?;
-        let mut findings = local_checks(&layout, &deck, suite, args.flat, args.tile_dbu, limits)?;
+        let (mut findings, density_decision) = local_checks_with_device(
+            &layout,
+            &deck,
+            suite,
+            args.flat,
+            args.tile_dbu,
+            limits,
+            opts.device,
+        )?;
         if suite.selects(Suite::Antenna) && deck.rules.iter().any(|r| r.suite == Suite::Antenna) {
             let masks = layout.flatten(limits)?;
             let antenna = rustdrc_antenna::check_antenna(&deck, &masks, layout.units, limits)?;
@@ -258,15 +361,20 @@ fn check(args: &CheckArgs, pdk: Pdk, suite: Suite) -> Result<Report> {
             limits.memory_for(findings.len().saturating_add(antenna.len()), 512)?;
             findings.extend(antenna);
         }
-        Ok((layout, findings))
+        Ok((layout, findings, density_decision))
     })?;
+    let decision = match density_decision {
+        Some(decision) => decision,
+        None => select_device(opts.device, &WorkloadProfile::serial_or_io(opts.threads))
+            .map_err(|err| Error::new("compute.device", err.to_string()))?,
+    };
     let report = Report::verified(pdk, suite, &deck, &layout, findings, enabled);
     Artifacts {
         overlay: args.out_overlay.as_deref(),
         rdb: args.out_rdb.as_deref(),
     }
     .write(&report, &layout, &deck, limits)?;
-    Ok(report)
+    Ok((report, decision))
 }
 
 fn bounded_read(path: &Path, limits: ResourceLimits) -> Result<Vec<u8>> {
@@ -290,7 +398,7 @@ fn bounded_read(path: &Path, limits: ResourceLimits) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn import_deck(args: ImportArgs) -> Result<u8> {
+fn import_deck(args: ImportArgs, opts: &GlobalOpts) -> Result<u8> {
     let (path, format) = if let Some(path) = args.klayout_drc {
         (path, importer::Format::KLayout)
     } else if let Some(path) = args.magic_tech {
@@ -315,11 +423,13 @@ fn import_deck(args: ImportArgs) -> Result<u8> {
             diagnostic.code, diagnostic.source, diagnostic.line, diagnostic.message
         );
     }
-    eprintln!(
-        "Imported {} layers and {} rules",
-        deck.layers.len(),
-        deck.rules.len()
-    );
+    if !opts.quiet {
+        eprintln!(
+            "Imported {} layers and {} rules",
+            deck.layers.len(),
+            deck.rules.len()
+        );
+    }
     Ok(
         if deck.import_diagnostics.is_empty() && !deck.rules.is_empty() {
             0
@@ -327,4 +437,57 @@ fn import_deck(args: ImportArgs) -> Result<u8> {
             2
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pdk_aliases_case_insensitively() {
+        for raw in ["ihp", "IHP", "ihp-sg13g2", "IHP-SG13G2"] {
+            assert_eq!(parse_pdk(raw).unwrap(), Pdk::IhpSg13g2);
+        }
+        for raw in ["sky130", "SKY130", "sky130a", "sky130A"] {
+            assert_eq!(parse_pdk(raw).unwrap(), Pdk::Sky130A);
+        }
+        for raw in ["gf180", "gf180mcu", "gf180mcuD", "gf180mcu-d", "GF180MCU-D"] {
+            assert_eq!(parse_pdk(raw).unwrap(), Pdk::Gf180mcuD);
+        }
+        assert!(parse_pdk("unknown-pdk").is_err());
+    }
+
+    #[test]
+    fn parses_global_flags_layout_alias_and_threads_zero() {
+        let cli = Cli::try_parse_from([
+            "rustdrc",
+            "check",
+            "--layout",
+            "chip.oas",
+            "--pdk",
+            "gf180mcu-d",
+            "--suite",
+            "density",
+            "--device",
+            "auto",
+            "--format",
+            "json",
+            "--threads",
+            "0",
+            "-v",
+        ])
+        .expect("CLI flags should parse");
+        assert_eq!(cli.device, Some(CliDevice::Auto));
+        assert_eq!(cli.format, OutputFormat::Json);
+        assert_eq!(cli.threads, 0);
+        assert!(resolve_threads(cli.threads) >= 1);
+        assert!(cli.verbose);
+        match cli.command {
+            Command::Check(args) => {
+                assert_eq!(args.gds, PathBuf::from("chip.oas"));
+                assert_eq!(args.pdk, Pdk::Gf180mcuD);
+            }
+            Command::ImportDeck(_) => panic!("expected Check"),
+        }
+    }
 }

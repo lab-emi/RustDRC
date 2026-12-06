@@ -32,3 +32,4 @@ rustdrc-geom = { path = "crates/rustdrc-geom" }
 rustdrc-rules = { path = "crates/rustdrc-rules" }
 rustdrc-hier = { path = "crates/rustdrc-hier" }
 rustdrc-antenna = { path = "crates/rustdrc-antenna" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "0871415cc674a65052f7ef5f52589fff023c9034", features = ["metal"] }

@@ -12,9 +12,11 @@ mod primitives;
 
 pub use boolean::{Boolean, Component, Region};
 pub use checks::*;
+pub use density::{density_workload_profile, window_areas_with_device};
 pub use distance::{Metric, Perimeter};
 pub use index::{DisjointSet, SpatialIndex};
 pub use primitives::{BBox, Corner, Edge, Point, Shape};
+pub use rusteda_compute::device::{DeviceChoice, DeviceDecision};
 
 use num_rational::BigRational;
 use serde::{Deserialize, Serialize};

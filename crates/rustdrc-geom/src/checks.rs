@@ -960,6 +960,25 @@ pub fn check_density(
     window: DensityWindow,
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
+    check_density_with_device(
+        region,
+        chip_bbox,
+        window,
+        limits,
+        rusteda_compute::device::DeviceChoice::Cpu,
+    )
+    .map(|(findings, _)| findings)
+}
+
+/// Sliding-window density evaluation with explicit accelerator selection (`cpu`, `gpu`, `auto`,
+/// `metal`, `cuda`).
+pub fn check_density_with_device(
+    region: &Region,
+    chip_bbox: BBox,
+    window: DensityWindow,
+    limits: ResourceLimits,
+    device: rusteda_compute::device::DeviceChoice,
+) -> Result<(Vec<Finding>, rusteda_compute::device::DeviceDecision)> {
     if window.size.into_iter().chain(window.step).any(|n| n <= 0)
         || window.min_ppm > window.max_ppm
         || window.max_ppm > 1_000_000
@@ -1004,7 +1023,7 @@ pub fn check_density(
         }
         Ok(())
     };
-    if region.shapes().iter().all(Shape::manhattan) {
+    let decision = if region.shapes().iter().all(Shape::manhattan) {
         let mut strips = Vec::new();
         for shape in region.shapes() {
             if let Some(rect) = shape.as_rect() {
@@ -1015,22 +1034,36 @@ pub fn check_density(
             limits.memory_for(strips.len(), 96)?;
         }
         if let [bbox] = windows.as_slice() {
+            let decision = rusteda_compute::device::select_device(
+                device,
+                &crate::density::density_workload_profile(
+                    strips.len(),
+                    1,
+                    rayon::current_num_threads(),
+                ),
+            )
+            .map_err(|err| Error::new("compute.device", err.to_string()))?;
             let area: i128 = strips
                 .iter()
                 .filter_map(|s| bbox.intersection(*s))
                 .map(BBox::area)
                 .sum();
             emit(*bbox, big(area))?;
+            decision
         } else {
-            for (bbox, area) in windows
-                .iter()
-                .copied()
-                .zip(crate::density::window_areas(&strips, &windows, limits)?)
-            {
+            let (areas, decision) =
+                crate::density::window_areas_with_device(&strips, &windows, limits, device)?;
+            for (bbox, area) in windows.iter().copied().zip(areas) {
                 emit(bbox, big(area))?;
             }
+            decision
         }
     } else {
+        let decision = rusteda_compute::device::select_device(
+            device,
+            &rusteda_compute::device::WorkloadProfile::serial_or_io(rayon::current_num_threads()),
+        )
+        .map_err(|err| Error::new("compute.device", err.to_string()))?;
         let index = SpatialIndex::new(region.shapes().iter().map(Shape::bbox));
         for bbox in windows {
             let mut intersecting = Vec::new();
@@ -1040,8 +1073,9 @@ pub fn check_density(
             })?;
             emit(bbox, crate::boolean::clipped_area(&intersecting, bbox))?;
         }
-    }
-    Ok(findings.items)
+        decision
+    };
+    Ok((findings.items, decision))
 }
 
 /// Well ties are clipped to their electrical domain. Coverage propagates

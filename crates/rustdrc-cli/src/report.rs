@@ -31,6 +31,8 @@ pub struct Report {
     pub rule_counts: BTreeMap<String, usize>,
     pub violations: Vec<Violation>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Diagnostic>,
@@ -90,6 +92,7 @@ impl Report {
             total_violations: Some(violations.len()),
             rule_counts,
             violations,
+            device: None,
             wall_ms: None,
             diagnostic: None,
         }
@@ -110,6 +113,7 @@ impl Report {
             total_violations: None,
             rule_counts: BTreeMap::new(),
             violations: Vec::new(),
+            device: None,
             wall_ms: None,
             diagnostic: Some(Diagnostic {
                 code: error.code,
