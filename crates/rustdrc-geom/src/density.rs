@@ -97,7 +97,7 @@ pub fn window_areas_with_device(
     )?;
     let threads = rayon::current_num_threads();
     let profile = density_workload_profile(rectangles.len(), windows.len(), threads);
-    let decision = select_device(device, &profile)
+    let mut decision = select_device(device, &profile)
         .map_err(|err| Error::new("compute.device", err.to_string()))?;
 
     if windows.is_empty() {
@@ -116,9 +116,16 @@ pub fn window_areas_with_device(
             .iter()
             .map(|b| [b.min.x, b.min.y, b.max.x, b.max.y])
             .collect();
-        let areas_u64 = density_windows_exact_u64(&rect_arr, &win_arr, true)
-            .map_err(|err| Error::new("compute.gpu", err.to_string()))?;
-        return Ok((areas_u64.into_iter().map(i128::from).collect(), decision));
+        match density_windows_exact_u64(&rect_arr, &win_arr, true) {
+            Ok(areas_u64) => {
+                return Ok((areas_u64.into_iter().map(i128::from).collect(), decision));
+            }
+            Err(_) if device.allows_cpu_fallback() => {
+                decision.selected = rusteda_compute::BackendKind::Cpu;
+                decision.reason = "gpu_runtime_fallback_to_cpu".into();
+            }
+            Err(err) => return Err(Error::new("compute.gpu", err.to_string())),
+        }
     }
 
     let areas = if threads > 1 && windows.len() >= 128 {

@@ -65,7 +65,7 @@ enum OutputFormat {
     after_help = AFTER_HELP
 )]
 struct Cli {
-    /// Compute accelerator (`cpu`, `gpu`, `auto`, `metal`, `cuda`; reads `$RUSTEDA_DEVICE` when omitted).
+    /// Compute accelerator (`auto`, `cpu`, `gpu`, `metal`, `cuda`; default: `auto`, reads `$RUSTEDA_DEVICE`).
     #[arg(long, value_enum, global = true)]
     device: Option<CliDevice>,
 
