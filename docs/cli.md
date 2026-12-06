@@ -1,0 +1,46 @@
+---
+title: RustDRC CLI Reference
+description: Command-line usage, PDK suites, deck import, exit codes, resource limits, and output formats for rustdrc.
+---
+
+# CLI Reference
+
+## `rustdrc check`
+
+```sh
+rustdrc check --gds <layout.gds|layout.oas> \
+  --pdk <ihp-sg13g2|sky130A|gf180mcuD> \
+  [--top <CELL>] \
+  [--suite <main|antenna|density|latchup|all>] \
+  [--deck <custom-deck.json>] \
+  [--threads <N>] \
+  [--flat | --tile-dbu <DBU>] \
+  [--out-rdb <markers.lyrdb>] \
+  [--out-overlay <overlay.json>] \
+  [--json] [--timing]
+```
+
+### Resource Budget Flags
+
+| Flag | Default | Purpose |
+| --- | ---: | --- |
+| `--max-input-bytes` | `256 MiB` | Rejects oversized GDSII/OASIS inputs before parsing |
+| `--max-shapes` | `4,000,000` | Caps total expanded shapes |
+| `--max-violations` | `250,000` | Bounds violation marker emission |
+| `--max-tiles` | `131,072` | Caps Hilbert halo tile count |
+| `--max-memory-bytes` | `768 MiB` | Bounds geometry and evaluation allocations |
+
+### Exit Codes
+
+- **`0`**: Clean layout — `0` violations across all selected rules.
+- **`1`**: Violations detected — markers emitted to JSON, `.lyrdb`, and/or overlay.
+- **`2`**: Invalid input, unsupported transform/fractional vertex (`geometry.non_integral_vertex`), or exhausted budget (`unverified` JSON with `null` violation total).
+
+## `rustdrc import-deck`
+
+```sh
+rustdrc import-deck --klayout-drc rules.drc --out deck.json
+rustdrc import-deck --magic-tech process.tech --out deck.json
+```
+
+Imported decks emit strict `rustdrc.deck.v1` JSON and preserve any untranslated source lines as explicit diagnostics; `rustdrc check` rejects a deck until all diagnostics are resolved.
