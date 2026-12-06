@@ -5,20 +5,30 @@ description: Command-line usage, PDK suites, deck import, exit codes, resource l
 
 # CLI Reference
 
+## Global Options
+
+Accepted before or after any subcommand:
+
+- `--device <auto|cpu|gpu|metal|cuda>` (default: `auto`, honoring `$RUSTEDA_DEVICE`): selects CPU or Apple Metal exact-`u64` sliding-window density accumulation (with `i128` overflow guard). Under `auto`, small/medium layouts stay on CPU (`25 ms` on 10.6k windows) and missing/failing GPUs always fall back safely to CPU.
+- `--threads <N>` (default: `0` = all logical CPUs).
+- `--format <text|json>` (`--json` alias), `-q`/`--quiet`, `-v`/`--verbose`, `-V`/`--version`.
+
 ## `rustdrc check`
 
 ```sh
-rustdrc check --gds <layout.gds|layout.oas> \
+rustdrc [--device auto|cpu|gpu|metal|cuda] [--threads 0] [--format text|json] \
+  check --layout <layout.gds|layout.oas> \
   --pdk <ihp-sg13g2|sky130A|gf180mcuD> \
   [--top <CELL>] \
   [--suite <main|antenna|density|latchup|all>] \
   [--deck <custom-deck.json>] \
-  [--threads <N>] \
   [--flat | --tile-dbu <DBU>] \
   [--out-rdb <markers.lyrdb>] \
   [--out-overlay <overlay.json>] \
   [--json] [--timing]
 ```
+
+(`--gds` is accepted as an alias for `--layout`; `--pdk` accepts case-insensitive short aliases `ihp`/`sg13g2`, `sky130`, `gf180`.)
 
 ### Resource Budget Flags
 

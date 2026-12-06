@@ -25,7 +25,7 @@ Legacy open-source physical verification relies on heavy C++/Ruby/Tcl stacks (**
 - **Zero False Negatives Across 3 Open PDKs**: Catches **108 / 108** planted geometric DRC mutants (`36` IHP SG13G2 + `36` SKY130A + `36` GF180MCU D) and **`0` missed violations** against **KLayout 0.30.13** and **Magic 8.3.703** on both geometric and process-order antenna rules.
 - **100×–230× Faster Process-Order Antenna Checking**: Checks full-chip GDSII antenna ratios (partial/cumulative metal area, sidewall area, cut area, diode threshold/linear/piecewise-linear models) in **3.0–7.5 ms** vs **685–815 ms** in KLayout/Magic, with **`0` missed violations**.
 - **Hierarchical Master Caching + Hilbert Halo Tiling**: Caches isolated cell masters by orientation and manufacturing-grid phase, then dispatches remaining interacting geometry across overlapping halo tiles in Hilbert order — checking a **1,000,000-shape hierarchy in `20.4 ms` (`19.1 MiB` RSS)** and a real **503,000-shape IHP SRAM in `10.72 s` (`198.4 MiB` RSS)**.
-- **Bit-Exact Determinism & Interoperable Outputs**: Identical SHA-256 JSON (`rusteda.v1`), KLayout marker database (`.lyrdb`), and `rustlayout.overlay.v1` outputs across `1 / 2 / 4 / 8` threads and `--flat` reference mode.
+- **Bit-Exact Determinism, Unified CLI & `--device auto`**: Identical SHA-256 JSON (`rusteda.v1`), KLayout marker database (`.lyrdb`), and `rustlayout.overlay.v1` outputs across `1 / 2 / 4 / 8` threads, `--flat` reference mode, and Apple Metal exact-`u64` sliding-window density evaluation (with `i128` overflow guard). Exposes unified global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with guaranteed CPU fallback when no GPU is present), `--threads 0` (all logical CPUs), `--format <text|json>`, `--layout` alias for `--gds`, and case-insensitive PDK aliases (`ihp-sg13g2`/`sg13g2`/`ihp`, `sky130A`/`sky130`, `gf180mcuD`/`gf180`).
 
 ---
 
@@ -66,23 +66,24 @@ See [Architecture](docs/architecture.md), [CLI Reference](docs/cli.md), and [Ben
 # Build release CLI (Rust 1.100+, edition 2024)
 cargo build --release -p rustdrc-cli
 
-# Run main DRC on GDSII with KLayout .lyrdb and RustLayout overlay output
-rustdrc check --gds chip.gds --pdk ihp-sg13g2 --top CHIP \
-  --suite main --threads 4 --json \
+# Run main DRC on GDSII with KLayout .lyrdb and RustLayout overlay output (--device auto & --threads 0 default)
+rustdrc check --layout chip.gds --pdk ihp-sg13g2 --top CHIP \
+  --suite main --format json \
   --out-rdb markers.lyrdb --out-overlay drc_overlay.json
 
-# Run process-order antenna DRC on OASIS
+# Run sliding-window density checks (auto CPU/Metal exact-u64 windows) or antenna DRC on OASIS
+rustdrc check --layout chip.oas --pdk sky130 --suite density --device auto --format json --verbose
 rustdrc check --gds chip.oas --pdk sky130A --suite antenna --json --timing
 
 # Run all suites (main, antenna, density, latchup)
-rustdrc check --gds chip.gds --pdk gf180mcuD --suite all --json
+rustdrc check --gds chip.gds --pdk gf180 --suite all --format json
 
 # Import an external KLayout .drc or Magic .tech rule deck
 rustdrc import-deck --klayout-drc rules.drc --out deck.json
 rustdrc import-deck --magic-tech process.tech --out deck.json
 ```
 
-Supported PDKs: `ihp-sg13g2`, `sky130A`, `gf180mcuD`. Supported suites: `main`, `antenna`, `density`, `latchup`, `all`. Exit codes: `0` (clean), `1` (violations), `2` (invalid or unverified input with diagnostic code and `null` violation total).
+Supported PDKs (case-insensitive aliases): `ihp-sg13g2` (`sg13g2`, `ihp`), `sky130A` (`sky130`), `gf180mcuD` (`gf180`). Supported suites: `main`, `antenna`, `density`, `latchup`, `all`. Global options: `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, `$RUSTEDA_DEVICE`), `--threads <N>` (default `0` = all logical CPUs), `--format <text|json>`, `-q`/`--quiet`, `-v`/`--verbose`. Exit codes: `0` (clean), `1` (violations), `2` (invalid or unverified input with diagnostic code and `null` violation total).
 
 ---
 
