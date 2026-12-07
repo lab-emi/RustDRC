@@ -4,7 +4,7 @@
 
 <p align="center">
   <strong>Clean-room, pure-Rust hierarchical &amp; tiled Design Rule Checking (DRC), process-order antenna verification, metal density, and latch-up engine for GDSII and OASIS.</strong><br>
-  36.7–51.2× faster full-chip DRC than KLayout &amp; Magic · 108/108 mutants caught · 0 FN across 3 open PDKs · Single-parse multi-suite fusion · Zero C++ or Ruby<br><br>
+  28.5–35.7× faster full-chip DRC than KLayout deep · 57.9× vs Magic · 100% CPU (0% GPU) E2E + Metal exact-u64 density · 108/108 mutants caught · 0 FN across 3 open PDKs<br><br>
   <a href="https://lab-emi.github.io/RustEDA/modules/rustdrc/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a> ·
@@ -22,7 +22,7 @@
 
 Legacy open-source physical verification relies on heavy C++/Ruby/Tcl stacks (**KLayout DRC** and **Magic DRC**) that often dominate over **50% of end-to-end RTL-to-GDS turnaround time** once synthesis and routing are accelerated (Amdahl's Law). **RustDRC** is a clean-room, **100% pure-Rust** replacement and fast native companion for KLayout and Magic DRC across **IHP SG13G2**, **SKY130A**, and **GF180MCU D**:
 
-- **36.7×–51.2× Faster Full-Chip Signoff DRC with Single-Parse Suite Fusion (`--suite-out`)**: Evaluates `main` + `antenna` + `latchup` in a single GDSII parse & geometry build (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) with Rayon-parallel antenna & scanline passes — checking full routed multi-design chips (`sha256_core`, `picorv32_top`, `aes_core`) in **`2.42–5.33 s`** on IHP SG13G2 (vs **`101.9–195.4 s`** in KLayout 0.30.13 on the same Apple M6 host = **`36.7×–42.1×` faster**, `0` vs `0`) and **`1.66 s`** on SKY130A `sha256_core` (vs **`85.1 s`** in Magic 8.3.703 = **`51.2×` faster**, `0` vs `0`).
+- **28.5×–57.9× Faster Full-Chip Signoff DRC with Single-Parse Suite Fusion (`--suite-out`, `100% CPU / 0% GPU`)**: Evaluates `main` + `antenna` + `latchup` in a single GDSII parse & geometry build (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) with Rayon-parallel antenna & scanline passes — checking full routed multi-design chips (`sha256_core`, `picorv32_top`, `aes_core`) in **`2.48–6.21 s`** on IHP SG13G2 (vs **`88.55–189.02 s`** in KLayout 0.30.13 `run_mode=deep`, `no_recommended=true`, 12 threads on the exact same Apple M6 host = **`28.5×–35.7×` faster**, `0` vs `0` main and `0` vs `0–172` antenna) and **`1.84 s`** on SKY130A `sha256_core` (vs **`106.45 s`** in Magic 8.3.703 `drc(full)` + ext + antenna = **`57.9×` faster**, `0` vs `0` on RustEDA GDS). All full-chip geometric DRC, antenna, and latch-up runs execute **100% on CPU (`0% GPU`)**.
 - **Zero False Negatives Across 3 Open PDKs**: Catches **108 / 108** planted geometric DRC mutants (`36` IHP SG13G2 + `36` SKY130A + `36` GF180MCU D) and **`0` missed violations** against **KLayout 0.30.13** and **Magic 8.3.703** on both geometric and process-order antenna rules.
 - **100×–230× Faster Process-Order Antenna Checking**: Checks full-chip GDSII antenna ratios (partial/cumulative metal area, sidewall area, cut area, diode threshold/linear/piecewise-linear models) in **3.0–7.5 ms** vs **685–815 ms** in KLayout/Magic, with **`0` missed violations**.
 - **Hierarchical Master Caching + Hilbert Halo Tiling**: Caches isolated cell masters by orientation and manufacturing-grid phase, then dispatches remaining interacting geometry across overlapping halo tiles in Hilbert order — checking a **1,000,000-shape hierarchy in `20.4 ms` (`19.1 MiB` RSS)** and a real **503,000-shape IHP SRAM in `10.72 s` (`198.4 MiB` RSS)**.
@@ -32,22 +32,23 @@ Legacy open-source physical verification relies on heavy C++/Ruby/Tcl stacks (**
 
 ## Verified Benchmarks & Oracle Parity
 
-All numbers come from live black-box cross-checks against **KLayout 0.30.13** and **Magic 8.3.703** on the same Apple M6 host (Phase 7, Phase 10, and 2026-12-07 multi-design receipts in [RustEDA Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)):
+All numbers come from live same-host Apple M6 (12 cores, 32 GiB UMA, macOS 27.2.1 arm64) black-box cross-checks against **KLayout 0.30.13** (`run_mode=deep`, `no_recommended=true`, 12 threads) and **Magic 8.3.703** (receipt in [RustEDA Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)). Geometric DRC, antenna, and latch-up run **100% CPU (`0% GPU`)**; sliding-window metal density supports Apple Metal exact-`u64` acceleration:
 
-| Benchmark / Verification Gate | RustDRC | External Oracle (`KLayout 0.30.13` / `Magic 8.3.703`) | Result / Delta |
-| --- | ---: | ---: | --- |
-| **Full-chip `ihp_sha256_core` (main+ant+LU)** | **2.42 s** (`0` viol.) | KLayout: `101.90 s` (`78.24` main + `23.66` ant, `0` viol.) | **42.1× faster**, `0` vs `0` |
-| **Full-chip `ihp_picorv32_top` (main+ant+LU)** | **4.40 s** (`0` viol.) | KLayout: `169.73 s` (`129.56` main + `40.17` ant, `0` viol.) | **38.5× faster**, `0` vs `0` |
-| **Full-chip `ihp_aes_core` (main+ant+LU)** | **5.33 s** (`0` viol.) | KLayout: `195.42 s` (`151.24` main + `44.18` ant, `0` viol.) | **36.7× faster**, `0` vs `0` |
-| **Full-chip `sky130_sha256_core` (main+ant+LU)** | **1.66 s** (`0` viol.) | Magic: `85.07 s` (full DRC + ant, `0` viol.) | **51.2× faster**, `0` vs `0` |
-| **3-PDK geometric mutant suite** (IHP / SKY130A / GF180) | **108 / 108 caught** (`108` clean controls) | KLayout & Magic corroborated | **0 missed (`0` FN)** |
-| **IHP SG13G2 antenna oracle** | **14 / 14** in **3.0 ms** | KLayout: 14 in `685.2 ms` | **229× faster**, `0` missed |
-| **SKY130A antenna oracle** | **2 / 1** in **7.5 ms** | Magic: 1 in `815.1 ms` | **109× faster**, `0` missed |
-| **GF180MCU D antenna oracle** | **3 / 3** in **5.4 ms** | KLayout: 3 in `700.4 ms` | **131× faster**, `0` missed |
-| **1M-shape hierarchical layout** | **20.4 ms** / **19.1 MiB RSS** | Bounded hierarchical cache | **O(unique masters)** |
-| **Real 503k-shape IHP SRAM GDS** | **10.72 s** / **198.4 MiB RSS** | Full tiled rule check | **< 200 MiB RSS** |
-| **Phase 10 3-PDK live campaign** (15 layouts) | Native `main` + `antenna` + `latchup` | KLayout (`10/10`) & Magic (`9/9`) | **0 false negatives** |
-| **Thread determinism** (`1T / 2T / 4T / 8T / --flat`) | Identical JSON, `.lyrdb`, overlay | Exact integer DBU + rational math | **Bit-exact SHA-256** |
+| Benchmark / Verification Gate | Compute / GPU | RustDRC | External Oracle (`KLayout 0.30.13` / `Magic 8.3.703`) | Result / Delta |
+| --- | --- | ---: | ---: | --- |
+| **Full-chip `ihp_sha256_core` (main+ant+LU)** | **CPU (0% GPU)** | **2.48 s** (`0` viol.) | KLayout deep 12T: `88.55 s` (`0` main / `42` ant on OSS GDS) | **35.7× faster**, `0/0` confirmed |
+| **Full-chip `ihp_picorv32_top` (main+ant+LU)** | **CPU (0% GPU)** | **4.87 s** (`0` viol.) | KLayout deep 12T: `138.83 s` (`0` main / `0` ant) | **28.5× faster**, `0/0` confirmed |
+| **Full-chip `ihp_aes_core` (main+ant+LU)** | **CPU (0% GPU)** | **6.21 s** (`0` viol.) | KLayout deep 12T: `189.02 s` (`0` main / `172` ant on OSS GDS) | **30.5× faster**, `0/0` confirmed |
+| **Full-chip `sky130_sha256_core` (main+ant+LU)** | **CPU (0% GPU)** | **1.84 s** (`0` viol.) | Magic `drc(full)` + ant + ext: `106.45 s` | **57.9× faster**, `0/0` confirmed |
+| **3-PDK geometric mutant suite** (IHP / SKY130A / GF180) | **CPU (0% GPU)** | **108 / 108 caught** (`108` clean controls) | KLayout & Magic corroborated | **0 missed (`0` FN)** |
+| **IHP SG13G2 antenna oracle** | **CPU (0% GPU)** | **14 / 14** in **3.0 ms** | KLayout: 14 in `685.2 ms` | **229× faster**, `0` missed |
+| **SKY130A antenna oracle** | **CPU (0% GPU)** | **2 / 1** in **7.5 ms** | Magic: 1 in `815.1 ms` | **109× faster**, `0` missed |
+| **GF180MCU D antenna oracle** | **CPU (0% GPU)** | **3 / 3** in **5.4 ms** | KLayout: 3 in `700.4 ms` | **131× faster**, `0` missed |
+| **1M-shape hierarchical layout** | **CPU (0% GPU)** | **20.4 ms** / **19.1 MiB RSS** | Bounded hierarchical cache | **O(unique masters)** |
+| **Real 503k-shape IHP SRAM GDS** | **CPU (0% GPU)** | **10.72 s** / **198.4 MiB RSS** | Full tiled rule check | **< 200 MiB RSS** |
+| **Sliding-window metal density (`--suite density`)** | **CPU / Metal GPU** | Exact-`u64` + `i128` guard | Bit-exact CPU parity | **Opt-in / `--device auto` GPU** |
+| **Phase 10 3-PDK live campaign** (15 layouts) | **CPU (0% GPU)** | Native `main` + `antenna` + `latchup` | KLayout (`10/10`) & Magic (`9/9`) | **0 false negatives** |
+| **Thread determinism** (`1T / 2T / 4T / 8T / --flat`) | **CPU / Metal GPU** | Identical JSON, `.lyrdb`, overlay | Exact integer DBU + rational math | **Bit-exact SHA-256** |
 
 ---
 

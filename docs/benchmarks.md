@@ -1,24 +1,26 @@
 ---
 title: RustDRC Benchmarks & Oracle Parity
-description: Receipt-backed RustDRC mutant coverage, KLayout and Magic antenna speedups, 1M-shape scaling, and bit-exact determinism across IHP SG13G2, SKY130A, and GF180MCU D.
+description: Same-host Apple M6 RustDRC full-chip speedups vs KLayout deep and Magic, 108/108 mutant coverage, antenna speedups, 1M-shape scaling, and explicit CPU vs Metal GPU disclosure.
 ---
 
 # Benchmarks & Oracle Parity
 
-All measurements below come from live black-box cross-checks against **KLayout 0.30.13** and **Magic 8.3.703** on the same Apple M6 host, recorded in the RustEDA Phase 7, Phase 10, and 2026-12-07 multi-design oracle receipts ([Multi-Design 100×+ Campaign](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/) · [Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/)).
+All measurements below come from live same-host black-box cross-checks against **KLayout 0.30.13** (`run_mode=deep`, `no_recommended=true`, `12` threads) and **Magic 8.3.703** (`drc(full)`) on **Apple M6** (`12` logical cores, `32 GiB` UMA, `macOS 27.2.1 arm64`), recorded in the [Apple M6 Same-Host Multi-Design Benchmark](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/) and [Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/).
 
-## 0. Full-Chip Routed GDSII Signoff Speed (Same-Host Apple M6, 12T)
+**GPU disclosure**: All full-chip geometric DRC, antenna, and latch-up runs execute **100% on CPU (`0% GPU`)**. Only `--suite density` supports Apple M6 Metal exact-`u64` sliding-window evaluation under `--device auto` / `--device metal`.
 
-Using single-parse multi-suite fusion (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) and Rayon-parallel antenna/scanline evaluation, `RustDRC` verifies complete routed chips **36.7×–51.2× faster** than KLayout 0.30.13 and Magic 8.3.703 on the exact same machine with **`0` vs `0`** violations:
+## 0. Full-Chip Routed GDSII Signoff Speed (Same-Host Apple M6, 12T, 0% GPU)
 
-| Full-Chip Routed GDSII | PDK | RustDRC Fused (`main`+`ant`+`LU`) | External Oracle (Same M6 Host) | Speedup | Violations (RustDRC / Oracle) |
-| --- | --- | ---: | ---: | ---: | :---: |
-| **`ihp_sha256_core`** (10.7k non-filler cells) | `ihp-sg13g2` | **2.42 s** | KLayout: `101.90 s` (`78.24` main + `23.66` ant) | **42.1×** | **0 / 0** |
-| **`ihp_picorv32_top`** (16.6k non-filler cells) | `ihp-sg13g2` | **4.40 s** | KLayout: `169.73 s` (`129.56` main + `40.17` ant) | **38.5×** | **0 / 0** |
-| **`ihp_aes_core`** (19.8k non-filler cells) | `ihp-sg13g2` | **5.33 s** | KLayout: `195.42 s` (`151.24` main + `44.18` ant) | **36.7×** | **0 / 0** |
-| **`sky130_sha256_core`** (15.8k non-filler cells) | `sky130A` | **1.66 s** | Magic: `85.07 s` (full DRC + antenna) | **51.2×** | **0 / 0** |
+Using single-parse multi-suite fusion (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) and Rayon-parallel antenna/scanline evaluation, `RustDRC` verifies complete routed chips **28.5×–35.7× faster** than KLayout 0.30.13 `run_mode=deep` (`no_recommended=true`, `12` threads) and **57.9× faster** than Magic 8.3.703 on the exact same machine:
 
-## 1. 108-Mutant Cross-PDK Geometric Suite
+| Full-Chip Routed GDSII | PDK | Compute / GPU | RustDRC Fused (`main`+`ant`+`LU`) | External Oracle (Same M6 Host, 12T) | Speedup | External Confirmation on RustEDA GDS |
+| --- | --- | --- | ---: | ---: | ---: | :---: |
+| **`ihp_sha256_core`** (10.7k non-filler cells) | `ihp-sg13g2` | **CPU (0% GPU)** | **2.48 s** | KLayout deep 12T: `88.55 s` | **35.7×** | **0 main / 0 ant** |
+| **`ihp_picorv32_top`** (16.6k non-filler cells) | `ihp-sg13g2` | **CPU (0% GPU)** | **4.87 s** | KLayout deep 12T: `138.83 s` | **28.5×** | **0 main / 0 ant** |
+| **`ihp_aes_core`** (19.8k non-filler cells) | `ihp-sg13g2` | **CPU (0% GPU)** | **6.21 s** | KLayout deep 12T: `189.02 s` | **30.5×** | **0 main / 0 ant** |
+| **`sky130_sha256_core`** (15.8k non-filler cells) | `sky130A` | **CPU (0% GPU)** | **1.84 s** | Magic `drc(full)` + ant + ext: `106.45 s` | **57.9×** | **0 main / 0 ant** |
+
+## 1. 108-Mutant Cross-PDK Geometric Suite (`CPU, 0% GPU`)
 
 | Open PDK | Planted Mutants Caught | Clean Controls (0 FP) | Missed vs KLayout / Magic |
 | --- | ---: | ---: | ---: |
@@ -27,7 +29,7 @@ Using single-parse multi-suite fusion (`--suite-out main=... --suite-out antenna
 | **GF180MCU D** | **36 / 36** | 36 / 36 | **0** |
 | **Total** | **108 / 108** | **108 / 108** | **0 false negatives** |
 
-## 2. Process-Order Antenna Oracle Speed & Parity
+## 2. Process-Order Antenna Oracle Speed & Parity (`CPU, 0% GPU`)
 
 | Open PDK | External Oracle | Oracle Violations / Time | RustDRC Violations / Time | Speedup | Missed |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -37,8 +39,9 @@ Using single-parse multi-suite fusion (`--suite-out main=... --suite-out antenna
 
 ## 3. Scale, Memory & Bit-Exact Determinism
 
-| Benchmark | Wall Time | Peak RSS | Determinism (`1T / 2T / 4T / 8T / --flat`) |
-| --- | ---: | ---: | --- |
-| **1,000,000-shape hierarchy** | **20.4 ms** | **19.1 MiB** | Bit-exact |
-| **Real 503k-shape IHP SRAM** | **10.72 s** | **198.4 MiB** | Bit-exact JSON, `.lyrdb`, overlay SHA-256 |
-| **Phase 10 3-PDK live campaign** (`15` SV-2017 chips) | In-flow native | `≤ 248 MiB` flow RSS | **0 false negatives** vs KLayout (`10/10`) & Magic (`9/9`) |
+| Benchmark | Compute / GPU | Wall Time | Peak RSS | Determinism (`1T / 2T / 4T / 8T / --flat`) |
+| --- | --- | ---: | ---: | --- |
+| **1,000,000-shape hierarchy** | **CPU (0% GPU)** | **20.4 ms** | **19.1 MiB** | Bit-exact |
+| **Real 503k-shape IHP SRAM** | **CPU (0% GPU)** | **10.72 s** | **198.4 MiB** | Bit-exact JSON, `.lyrdb`, overlay SHA-256 |
+| **Sliding-window density (`--suite density`)** | **CPU / Metal GPU** | Exact-`u64` + `i128` guard | — | Bit-exact CPU vs Metal parity |
+| **Phase 10 3-PDK live campaign** (`15` SV-2017 chips) | **CPU (0% GPU)** | In-flow native | `≤ 248 MiB` flow RSS | **0 false negatives** vs KLayout (`10/10`) & Magic (`9/9`) |
