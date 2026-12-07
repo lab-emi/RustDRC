@@ -1,6 +1,7 @@
 use crate::{BBox, Result};
 
 const LEAF_LEN: usize = 12;
+const PAR_SPLIT_MIN: usize = 8192;
 
 /// Deterministic packed bounding-volume hierarchy.
 pub struct SpatialIndex {
@@ -25,10 +26,19 @@ impl SpatialIndex {
             .enumerate()
             .map(|(i, b)| (b, i))
             .collect();
-        let mut nodes = Vec::with_capacity(items.len().div_ceil(LEAF_LEN) * 4);
-        if !items.is_empty() {
-            build(&mut items, 0, &mut nodes);
+        if items.is_empty() {
+            return Self {
+                items,
+                nodes: Vec::new(),
+            };
         }
+        let nodes = if items.len() >= PAR_SPLIT_MIN {
+            build_parallel(&mut items, 0, 4)
+        } else {
+            let mut nodes = Vec::with_capacity(items.len().div_ceil(LEAF_LEN) * 4);
+            build(&mut items, 0, &mut nodes);
+            nodes
+        };
         Self { items, nodes }
     }
 
@@ -83,6 +93,57 @@ impl SpatialIndex {
         }
         Ok(())
     }
+}
+
+fn build_parallel(items: &mut [(BBox, usize)], offset: usize, depth: usize) -> Vec<Node> {
+    if depth == 0 || items.len() < PAR_SPLIT_MIN {
+        let mut nodes = Vec::with_capacity(items.len().div_ceil(LEAF_LEN) * 4);
+        build(items, offset, &mut nodes);
+        return nodes;
+    }
+    let bbox = items
+        .iter()
+        .skip(1)
+        .fold(items[0].0, |acc, item| acc.union(item.0));
+    let mid = items.len() / 2;
+    let x_axis = bbox.width() >= bbox.height();
+    items.select_nth_unstable_by_key(mid, |(b, id)| {
+        if x_axis {
+            (b.min.x + b.max.x, b.min.y + b.max.y, *id)
+        } else {
+            (b.min.y + b.max.y, b.min.x + b.max.x, *id)
+        }
+    });
+    let (left_slice, right_slice) = items.split_at_mut(mid);
+    let (mut left_nodes, mut right_nodes) = rayon::join(
+        || build_parallel(left_slice, offset, depth - 1),
+        || build_parallel(right_slice, offset + mid, depth - 1),
+    );
+    let left_base = 1usize;
+    let right_base = 1 + left_nodes.len();
+    for node in &mut left_nodes {
+        if let NodeKind::Branch { left, right } = &mut node.kind {
+            *left += left_base;
+            *right += left_base;
+        }
+    }
+    for node in &mut right_nodes {
+        if let NodeKind::Branch { left, right } = &mut node.kind {
+            *left += right_base;
+            *right += right_base;
+        }
+    }
+    let mut nodes = Vec::with_capacity(1 + left_nodes.len() + right_nodes.len());
+    nodes.push(Node {
+        bbox,
+        kind: NodeKind::Branch {
+            left: left_base,
+            right: right_base,
+        },
+    });
+    nodes.append(&mut left_nodes);
+    nodes.append(&mut right_nodes);
+    nodes
 }
 
 fn build(items: &mut [(BBox, usize)], offset: usize, nodes: &mut Vec<Node>) -> usize {

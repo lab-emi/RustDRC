@@ -12,3 +12,4 @@ rustdrc-rules.workspace = true
 rustdrc-hier.workspace = true
 num-bigint.workspace = true
 num-rational.workspace = true
+rayon.workspace = true

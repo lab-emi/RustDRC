@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use rayon::prelude::*;
 use rustdrc_geom::{BBox, Error, Point, Region, ResourceLimits, Result, Shape};
 use rustdrc_rules::{Deck, Layer, Suite};
 use rustlayout_core::{Affine2D, LayerKey, LayoutError, LayoutUnits, Linear2D};
@@ -309,15 +310,66 @@ impl Layout {
                 .saturating_mul(224)
                 .saturating_add(root.vertices.saturating_mul(32)),
         )?;
-        let mut shapes = BTreeMap::new();
-        self.visit(self.top, Transform::IDENTITY, &mut |key, shape| {
-            shapes.entry(key).or_insert_with(Vec::new).push(shape);
-            Ok(())
-        })?;
+        let mut shapes: BTreeMap<LayerKey, Vec<Shape>> = BTreeMap::new();
+        for (&key, region) in &root.layers {
+            shapes.insert(key, region.shapes().to_vec());
+        }
+        if root.children.len() >= 64 {
+            let chunks: Result<Vec<BTreeMap<LayerKey, Vec<Shape>>>> = root
+                .children
+                .par_chunks(64)
+                .map(|chunk| {
+                    let mut local = BTreeMap::new();
+                    for &children in chunk {
+                        if self.masters[&children.cell].shapes == 0 {
+                            continue;
+                        }
+                        children
+                            .for_each(|child| self.visit_into(children.cell, child, &mut local))?;
+                    }
+                    Ok(local)
+                })
+                .collect();
+            for chunk in chunks? {
+                for (key, mut list) in chunk {
+                    shapes.entry(key).or_default().append(&mut list);
+                }
+            }
+        } else {
+            for &children in &root.children {
+                if self.masters[&children.cell].shapes == 0 {
+                    continue;
+                }
+                children.for_each(|child| self.visit_into(children.cell, child, &mut shapes))?;
+            }
+        }
         Ok(shapes
             .into_iter()
             .map(|(key, shapes)| (key, Region::new(shapes)))
             .collect())
+    }
+
+    fn visit_into(
+        &self,
+        cell: CellId,
+        pose: Transform,
+        out: &mut BTreeMap<LayerKey, Vec<Shape>>,
+    ) -> Result<()> {
+        let master = &self.masters[&cell];
+        for (&key, region) in &master.layers {
+            let dst = out.entry(key).or_default();
+            dst.reserve(region.shapes().len());
+            for shape in region.shapes() {
+                dst.push(shape.map(|p| pose.point(p))?);
+            }
+        }
+        for &children in &master.children {
+            if self.masters[&children.cell].shapes == 0 {
+                continue;
+            }
+            children.for_each(|child| self.visit_into(children.cell, pose.compose(child)?, out))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn visit(

@@ -1,6 +1,6 @@
 ---
 title: RustDRC — Pure-Rust Hierarchical DRC & Antenna Engine
-description: Clean-room pure-Rust GDSII/OASIS Design Rule Checking (DRC), process-order antenna, density, and latch-up engine for IHP SG13G2, SKY130A, and GF180MCU D with 0 false negatives vs KLayout and Magic.
+description: Clean-room pure-Rust GDSII/OASIS Design Rule Checking (DRC), process-order antenna, density, and latch-up engine for IHP SG13G2, SKY130A, and GF180MCU D — 36.7x–51.2x faster than KLayout and Magic on full chips with 0 false negatives.
 ---
 
 # RustDRC
@@ -18,6 +18,8 @@ Clean-room, 100% pure-Rust hierarchical and Hilbert-tiled Design Rule Checking (
 
 | Verification Metric | RustDRC | External Oracle | Result |
 | --- | ---: | ---: | --- |
+| **Full-chip IHP DRC + Antenna + LU** (`sha256` / `picorv32` / `aes`) | **2.42 / 4.40 / 5.33 s** | KLayout 0.30.13 (`101.9 / 169.7 / 195.4 s`) | **36.7×–42.1× faster**, `0` vs `0` |
+| **Full-chip SKY130A DRC + Antenna + LU** (`sha256_core`) | **1.66 s** | Magic 8.3.703 (`85.07 s`) | **51.2× faster**, `0` vs `0` |
 | **3-PDK geometric mutants** (IHP / SKY130A / GF180) | **108 / 108 caught** | KLayout 0.30.13 & Magic 8.3.703 | **0 missed (`0` FN)** |
 | **Process-order antenna** (IHP / SKY130A / GF180) | **3.0 / 7.5 / 5.4 ms** | `685 / 815 / 700 ms` | **109×–229× faster**, `0` missed |
 | **1M-shape hierarchical layout** | **20.4 ms** / **19.1 MiB RSS** | Bounded hierarchical cache | **Deterministic 1T–8T** |

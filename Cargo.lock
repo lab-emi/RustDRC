@@ -472,6 +472,7 @@ version = "0.1.0"
 dependencies = [
  "num-bigint",
  "num-rational",
+ "rayon",
  "rustdrc-geom",
  "rustdrc-hier",
  "rustdrc-rules",

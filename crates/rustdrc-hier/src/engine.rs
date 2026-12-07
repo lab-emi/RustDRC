@@ -4,11 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use num_rational::BigRational;
 use rayon::prelude::*;
 use rustdrc_geom::{
-    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, Point, Region,
-    ResourceLimits, Result, SameNetMode, Shape, SpatialIndex, check_density_with_device,
-    check_enclosure, check_eol_enclosure, check_eol_spacing_with_run, check_latchup,
-    check_min_area, check_min_hole_area, check_min_spacing, check_min_width, check_notch,
-    check_off_grid, check_spacing_with_labels, check_two_layer_spacing_filtered,
+    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, IndexedShape,
+    Point, Region, ResourceLimits, Result, SameNetMode, Shape, SpatialIndex,
+    check_density_with_device, check_enclosure, check_eol_enclosure, check_eol_spacing_with_run,
+    check_latchup, check_min_area, check_min_hole_area, check_min_spacing, check_min_width,
+    check_notch, check_off_grid, check_spacing_with_labels, check_two_layer_spacing_filtered,
     check_wide_metal_spacing,
 };
 use rustdrc_rules::{Check, Deck, Suite};
@@ -329,8 +329,32 @@ impl Hierarchy<'_> {
             })
             .collect();
         ordered.sort_unstable_by_key(|(tile, _)| *tile);
+        let tile_count = ordered.chunk_by(|a, b| a.0 == b.0).count();
+        self.limits.tiles(tile_count)?;
+        if tile_count == 1 {
+            // Single merged tile (e.g. full-chip power rails): move shapes directly
+            // into `masks` without cloning all polygons or double-charging memory.
+            let mut grouped: BTreeMap<LayerKey, Vec<Shape>> = BTreeMap::new();
+            for (_, (key, shape)) in ordered {
+                grouped.entry(key).or_default().push(shape);
+            }
+            let masks: MaskRegions = grouped
+                .into_iter()
+                .map(|(k, shapes)| (k, Region::new(shapes)))
+                .collect();
+            let (mut findings, _) = evaluate(
+                self.deck,
+                &masks,
+                self.layout.units,
+                Suite::Main,
+                None,
+                self.limits,
+                DeviceChoice::Cpu,
+            )?;
+            canonical(&mut findings, self.limits)?;
+            return Ok(findings);
+        }
         let tiles: Vec<_> = ordered.chunk_by(|a, b| a.0 == b.0).collect();
-        self.limits.tiles(tiles.len())?;
         let count = AtomicUsize::new(0);
         let results: Vec<_> = tiles
             .into_par_iter()
@@ -397,24 +421,102 @@ fn hilbert(x: u64, y: u64) -> u128 {
     value
 }
 
-fn evaluate(
+/// Collect all layer names that need to be normalized/derived before calling
+/// [`evaluate_with_precomputed_layers`] in parallel across multiple suites.
+pub fn suite_needed_layers<'a>(deck: &'a Deck, suite: Suite) -> Vec<&'a str> {
+    let mut needed: Vec<&'a str> = Vec::new();
+    for rule in deck.rules.iter().filter(|r| suite.selects(r.suite)) {
+        match &rule.check {
+            Check::MinWidth { layer, .. }
+            | Check::MinSpacing { layer, .. }
+            | Check::WideMetalSpacing { layer, .. }
+            | Check::EolSpacing { layer, .. }
+            | Check::MinArea { layer, .. }
+            | Check::MinHoleArea { layer, .. }
+            | Check::Notch { layer, .. }
+            | Check::Density { layer, .. } => needed.push(layer.as_str()),
+            Check::SameNetSpacing {
+                layer, connections, ..
+            } => {
+                needed.push(layer.as_str());
+                for [a, b] in connections {
+                    needed.push(a.as_str());
+                    needed.push(b.as_str());
+                }
+            }
+            Check::EolEnclosure { outer, inner, .. } | Check::Enclosure { outer, inner, .. } => {
+                needed.push(outer.as_str());
+                needed.push(inner.as_str());
+            }
+            Check::TwoLayerSpacing { a, b, .. } => {
+                needed.push(a.as_str());
+                needed.push(b.as_str());
+            }
+            Check::OffGrid { layer } => {
+                if !matches!(
+                    deck.layers.get(layer),
+                    Some(rustdrc_rules::Layer::Gds { .. })
+                ) {
+                    needed.push(layer.as_str());
+                }
+            }
+            Check::Latchup {
+                active, well, taps, ..
+            } => {
+                needed.push(active.as_str());
+                needed.push(well.as_str());
+                needed.push(taps.as_str());
+            }
+            Check::Antenna { .. } => {}
+        }
+    }
+    needed.sort_unstable();
+    needed.dedup();
+    needed
+}
+
+/// Evaluate all rules in `suite` using an already-populated (or lazily precomputed)
+/// `Layers` cache. Enables sharing one GDS flatten + layer-normalization cache across
+/// multiple suites (e.g., `main` + `antenna` + `latchup`).
+pub fn evaluate_with_layers(
     deck: &Deck,
-    masks: &MaskRegions,
+    layers: &mut Layers<'_>,
     units: Units,
     suite: Suite,
     bbox: Option<BBox>,
     limits: ResourceLimits,
     device: DeviceChoice,
 ) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
-    let mut results = Vec::new();
-    let mut decision: Option<DeviceDecision> = None;
-    let mut layers = Layers::new(deck, masks, units, limits);
-    for (index, rule) in deck
+    let needed = suite_needed_layers(deck, suite);
+    if !needed.is_empty() {
+        layers.precompute_parallel(&needed)?;
+    }
+    evaluate_with_precomputed_layers(deck, layers, units, suite, bbox, limits, device)
+}
+
+/// Read-only variant of [`evaluate_with_layers`] for running multiple suites concurrently
+/// after calling `layers.precompute_parallel(...)` for all required layers.
+pub fn evaluate_with_precomputed_layers(
+    deck: &Deck,
+    layers_ref: &Layers<'_>,
+    units: Units,
+    suite: Suite,
+    bbox: Option<BBox>,
+    limits: ResourceLimits,
+    device: DeviceChoice,
+) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
+    let selected: Vec<(usize, &rustdrc_rules::Rule)> = deck
         .rules
         .iter()
         .enumerate()
         .filter(|(_, r)| suite.selects(r.suite))
-    {
+        .collect();
+    if selected.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    let eval_rule = |index: usize,
+                     rule: &rustdrc_rules::Rule|
+     -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
         let dbu = |nm| units.dbu(nm);
         let area = |nm2: i64| {
             BigRational::new(
@@ -422,9 +524,10 @@ fn evaluate(
                 (i128::from(units.pm_per_dbu).pow(2)).into(),
             )
         };
+        let mut local_decision = None;
         let found = match &rule.check {
             Check::MinWidth { layer, min_nm } => {
-                check_min_width(layers.get(layer)?.as_ref(), dbu(*min_nm)?, limits)?
+                check_min_width(layers_ref.cached(layer)?.as_ref(), dbu(*min_nm)?, limits)?
             }
             Check::MinSpacing {
                 layer,
@@ -432,7 +535,7 @@ fn evaluate(
                 metric,
                 include_notch,
             } => {
-                let region = layers.get(layer)?;
+                let region = layers_ref.cached(layer)?;
                 let distance = dbu(*min_nm)?;
                 let mut output =
                     check_min_spacing(&region, distance, *metric, SameNetMode::Any, limits)?;
@@ -447,8 +550,8 @@ fn evaluate(
                 metric,
                 connections,
             } => {
-                let region = layers.get(layer)?;
-                let labels = net_labels(&mut layers, layer, connections, limits)?;
+                let region = layers_ref.cached(layer)?;
+                let labels = net_labels_readonly(layers_ref, layer, connections, limits)?;
                 let mut found = check_spacing_with_labels(
                     &region,
                     dbu(*min_nm)?,
@@ -467,7 +570,7 @@ fn evaluate(
                 run_nm,
                 min_nm,
             } => check_wide_metal_spacing(
-                layers.get(layer)?.as_ref(),
+                layers_ref.cached(layer)?.as_ref(),
                 dbu(*width_nm)?,
                 dbu(*run_nm)?,
                 dbu(*min_nm)?,
@@ -480,7 +583,7 @@ fn evaluate(
                 within_nm,
                 min_prl_nm,
             } => check_eol_spacing_with_run(
-                layers.get(layer)?.as_ref(),
+                layers_ref.cached(layer)?.as_ref(),
                 dbu(*width_nm)?,
                 dbu(*space_nm)?,
                 dbu(*within_nm)?,
@@ -494,8 +597,8 @@ fn evaluate(
                 run_nm,
                 min_nm,
             } => check_eol_enclosure(
-                layers.get(outer)?.as_ref(),
-                layers.get(inner)?.as_ref(),
+                layers_ref.cached(outer)?.as_ref(),
+                layers_ref.cached(inner)?.as_ref(),
                 dbu(*width_nm)?,
                 dbu(*run_nm)?,
                 dbu(*min_nm)?,
@@ -508,8 +611,8 @@ fn evaluate(
                 metric,
                 allow_interaction,
             } => check_two_layer_spacing_filtered(
-                layers.get(a)?.as_ref(),
-                layers.get(b)?.as_ref(),
+                layers_ref.cached(a)?.as_ref(),
+                layers_ref.cached(b)?.as_ref(),
                 dbu(*min_nm)?,
                 *metric,
                 *allow_interaction,
@@ -521,24 +624,26 @@ fn evaluate(
                 min_nm,
                 opposite_nm,
             } => check_enclosure(
-                layers.get(outer)?.as_ref(),
-                layers.get(inner)?.as_ref(),
+                layers_ref.cached(outer)?.as_ref(),
+                layers_ref.cached(inner)?.as_ref(),
                 dbu(*min_nm)?,
                 opposite_nm.map(dbu).transpose()?,
                 limits,
             )?,
             Check::MinArea { layer, min_nm2 } => {
-                check_min_area(layers.get(layer)?.as_ref(), &area(*min_nm2), limits)?
+                check_min_area(layers_ref.cached(layer)?.as_ref(), &area(*min_nm2), limits)?
             }
             Check::MinHoleArea { layer, min_nm2 } => {
-                check_min_hole_area(layers.get(layer)?.as_ref(), &area(*min_nm2), limits)?
+                check_min_hole_area(layers_ref.cached(layer)?.as_ref(), &area(*min_nm2), limits)?
             }
             Check::Notch { layer, min_nm } => {
-                check_notch(layers.get(layer)?.as_ref(), dbu(*min_nm)?, limits)?
+                check_notch(layers_ref.cached(layer)?.as_ref(), dbu(*min_nm)?, limits)?
             }
-            Check::OffGrid { layer } => {
-                check_off_grid(layers.raw(layer)?.as_ref(), dbu(deck.grid_nm)?, limits)?
-            }
+            Check::OffGrid { layer } => check_off_grid(
+                layers_ref.raw_readonly(layer)?.as_ref(),
+                dbu(deck.grid_nm)?,
+                limits,
+            )?,
             Check::Density {
                 layer,
                 window_nm,
@@ -548,7 +653,7 @@ fn evaluate(
                 max_ppm,
             } => {
                 let Some(bbox) = bbox else {
-                    continue;
+                    return Ok((Vec::new(), None));
                 };
                 let whole = [bbox.width(), bbox.height()];
                 let (size, step) = if *global {
@@ -560,10 +665,10 @@ fn evaluate(
                     )
                 };
                 if whole.into_iter().any(|d| d == 0) {
-                    continue;
+                    return Ok((Vec::new(), None));
                 }
                 let (found, dec) = check_density_with_device(
-                    layers.get(layer)?.as_ref(),
+                    layers_ref.cached(layer)?.as_ref(),
                     bbox,
                     DensityWindow {
                         size,
@@ -574,9 +679,7 @@ fn evaluate(
                     limits,
                     device,
                 )?;
-                if decision.is_none() || dec.uses_gpu() {
-                    decision = Some(dec);
-                }
+                local_decision = Some(dec);
                 found
             }
             Check::Latchup {
@@ -586,14 +689,14 @@ fn evaluate(
                 side,
                 max_nm,
             } => check_latchup(
-                layers.get(active)?.as_ref(),
-                layers.get(well)?.as_ref(),
-                layers.get(taps)?.as_ref(),
+                layers_ref.cached(active)?.as_ref(),
+                layers_ref.cached(well)?.as_ref(),
+                layers_ref.cached(taps)?.as_ref(),
                 *side,
                 dbu(*max_nm)?,
                 limits,
             )?,
-            Check::Antenna { .. } => continue,
+            Check::Antenna { .. } => return Ok((Vec::new(), None)),
         };
         let mut found: Vec<_> = found
             .into_iter()
@@ -604,19 +707,51 @@ fn evaluate(
             .collect();
         found.sort_unstable();
         found.dedup();
+        Ok((found, local_decision))
+    };
+
+    let per_rule: Vec<(Vec<RuleFinding>, Option<DeviceDecision>)> = if selected.len() > 1 {
+        selected
+            .par_iter()
+            .map(|&(index, rule)| eval_rule(index, rule))
+            .collect::<Result<_>>()?
+    } else {
+        vec![eval_rule(selected[0].0, selected[0].1)?]
+    };
+    let mut results = Vec::new();
+    let mut decision: Option<DeviceDecision> = None;
+    for (found, dec) in per_rule {
+        if let Some(d) = dec
+            && (decision.is_none() || d.uses_gpu())
+        {
+            decision = Some(d);
+        }
         extend_findings(&mut results, found, limits)?;
     }
     Ok((results, decision))
 }
 
-fn net_labels(
-    layers: &mut Layers<'_>,
+fn evaluate(
+    deck: &Deck,
+    masks: &MaskRegions,
+    units: Units,
+    suite: Suite,
+    bbox: Option<BBox>,
+    limits: ResourceLimits,
+    device: DeviceChoice,
+) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
+    let mut layers = Layers::new(deck, masks, units, limits);
+    evaluate_with_layers(deck, &mut layers, units, suite, bbox, limits, device)
+}
+
+fn net_labels_readonly(
+    layers: &Layers<'_>,
     output: &str,
     connections: &[[String; 2]],
     limits: ResourceLimits,
 ) -> Result<Vec<usize>> {
     if connections.is_empty() {
-        return layers.get(output)?.component_labels(limits);
+        return layers.cached(output)?.component_labels(limits);
     }
     let names = BTreeSet::from_iter(
         std::iter::once(output).chain(connections.iter().flatten().map(String::as_str)),
@@ -624,7 +759,7 @@ fn net_labels(
     let mut total = 0usize;
     let mut masks = BTreeMap::new();
     for name in names {
-        let region = layers.get(name)?;
+        let region = layers.cached(name)?;
         masks.insert(name, (region.clone(), total));
         total += region.shapes().len();
     }
@@ -639,13 +774,27 @@ fn net_labels(
         let (a, ia) = &masks[a.as_str()];
         let (b, ib) = &masks[b.as_str()];
         let index = SpatialIndex::new(b.shapes().iter().map(Shape::bbox));
-        for (i, shape) in a.shapes().iter().enumerate() {
-            index.visit(shape.bbox(), |j| {
-                if shape.touches(&b.shapes()[j]) {
-                    dsu.union(i + ia, j + ib);
-                }
-                Ok(())
-            })?;
+        let a_idx: Vec<IndexedShape<'_>> = a.shapes().par_iter().map(IndexedShape::new).collect();
+        let b_idx: Vec<IndexedShape<'_>> = b.shapes().par_iter().map(IndexedShape::new).collect();
+        let pairs: Result<Vec<Vec<(usize, usize)>>> = a
+            .shapes()
+            .par_iter()
+            .enumerate()
+            .map(|(i, shape)| {
+                let mut local = Vec::new();
+                index.visit(shape.bbox(), |j| {
+                    if a_idx[i].touches(&b_idx[j]) {
+                        local.push((i + ia, j + ib));
+                    }
+                    Ok(())
+                })?;
+                Ok(local)
+            })
+            .collect();
+        for batch in pairs? {
+            for (u, v) in batch {
+                dsu.union(u, v);
+            }
         }
     }
     let (region, offset) = &masks[output];

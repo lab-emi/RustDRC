@@ -310,7 +310,7 @@ impl Shape {
         }
     }
 
-    fn first_vertex(&self) -> Point {
+    pub(crate) fn first_vertex(&self) -> Point {
         self.rings
             .as_ref()
             .map_or(self.bbox.min, |rings| rings[0][0])
@@ -364,15 +364,28 @@ impl Shape {
     }
 
     pub(crate) fn contains_twice(&self, x: i128, y: i128) -> bool {
+        let min_x2 = 2 * i128::from(self.bbox.min.x);
+        let max_x2 = 2 * i128::from(self.bbox.max.x);
+        let min_y2 = 2 * i128::from(self.bbox.min.y);
+        let max_y2 = 2 * i128::from(self.bbox.max.y);
+        if x < min_x2 || x >= max_x2 || y < min_y2 || y >= max_y2 {
+            return false;
+        }
+        if self.rings.is_none() {
+            return true;
+        }
         let mut winding = 0i64;
         self.visit_rings(|ring| {
             for e in ring_edges(ring) {
                 let (ay, by) = (i128::from(e.start.y) * 2, i128::from(e.end.y) * 2);
-                let side = cross(e.vector(), (x - 2 * i128::from(e.start.x), y - ay));
-                if ay <= y && y < by && side > 0 {
-                    winding += 1;
-                }
-                if by <= y && y < ay && side < 0 {
+                if ay <= y && y < by {
+                    if cross(e.vector(), (x - 2 * i128::from(e.start.x), y - ay)) > 0 {
+                        winding += 1;
+                    }
+                } else if by <= y
+                    && y < ay
+                    && cross(e.vector(), (x - 2 * i128::from(e.start.x), y - ay)) < 0
+                {
                     winding -= 1;
                 }
             }

@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use num_rational::BigRational;
 use num_traits::{ToPrimitive, Zero};
+use rayon::prelude::*;
 
+use crate::checks::IndexedShape;
 use crate::primitives::{big, cross, dot, ring_edges, signed_area2};
 use crate::{
     BBox, DisjointSet, Edge, Error, Perimeter, Point, ResourceLimits, Result, Shape, SpatialIndex,
@@ -103,12 +105,13 @@ impl Region {
             .map(|shape| (shape, 0))
             .chain(rhs.shapes.iter().map(|shape| (shape, 1)))
             .collect();
-        let mut output = Vec::new();
-        for group in groups(&all, 0, limits)?.chunk_by(|a, b| a.0 == b.0) {
+        let grouped = groups(&all, 0, limits)?;
+        let clusters: Vec<_> = grouped.chunk_by(|a, b| a.0 == b.0).collect();
+        let eval_group = |group: &[(usize, usize)]| -> Result<Vec<Shape>> {
             if group.len() == 1 {
                 let (shape, side) = all[group[0].1];
                 if !operation.apply(side == 0, side == 1) {
-                    continue;
+                    return Ok(Vec::new());
                 }
                 if shape.as_rect().is_some()
                     || if side == 0 {
@@ -117,24 +120,36 @@ impl Region {
                         rhs.normalized
                     }
                 {
-                    output.push(shape.clone());
-                    continue;
+                    return Ok(vec![shape.clone()]);
                 }
             }
             let cluster: Vec<_> = group.iter().map(|&(_, i)| all[i]).collect();
             if operation == Boolean::And && cluster.iter().all(|item| item.1 == cluster[0].1)
                 || operation == Boolean::Not && cluster.iter().all(|item| item.1 == 1)
             {
-                continue;
+                return Ok(Vec::new());
             }
-            let mut parts = if cluster.iter().all(|(shape, _)| shape.manhattan()) {
+            if cluster.iter().all(|(shape, _)| shape.manhattan()) {
                 let strips = scan(&cluster, operation, limits)?;
-                trace(rectangle_edges(&strips), limits)?
+                trace(rectangle_edges(&strips), limits)
             } else {
-                trace(general_edges(&cluster, operation, limits)?, limits)?
-            };
-            limits.shapes(output.len() + parts.len())?;
-            output.append(&mut parts);
+                trace(general_edges(&cluster, operation, limits)?, limits)
+            }
+        };
+        let mut output = Vec::new();
+        if clusters.len() >= 16 {
+            let batches: Result<Vec<Vec<Shape>>> =
+                clusters.par_iter().map(|group| eval_group(group)).collect();
+            for mut parts in batches? {
+                limits.shapes(output.len() + parts.len())?;
+                output.append(&mut parts);
+            }
+        } else {
+            for group in clusters {
+                let mut parts = eval_group(group)?;
+                limits.shapes(output.len() + parts.len())?;
+                output.append(&mut parts);
+            }
         }
         output.sort_unstable();
         Ok(Self::from_normalized(output))
@@ -167,11 +182,24 @@ impl Region {
         let a = self.normalized(limits)?;
         let b = rhs.normalized(limits)?;
         let index = SpatialIndex::new(b.shapes.iter().map(Shape::bbox));
-        let output = a
-            .shapes
-            .into_iter()
-            .filter(|shape| index.any(shape.bbox(), |i| shape.touches(&b.shapes[i])))
-            .collect();
+        let b_indexed: Vec<IndexedShape<'_>> = b.shapes.par_iter().map(IndexedShape::new).collect();
+        let output: Vec<Shape> = if a.shapes.len() >= 128 {
+            a.shapes
+                .into_par_iter()
+                .filter(|shape| {
+                    let s_idx = IndexedShape::new(shape);
+                    index.any(shape.bbox(), |i| s_idx.touches(&b_indexed[i]))
+                })
+                .collect()
+        } else {
+            a.shapes
+                .into_iter()
+                .filter(|shape| {
+                    let s_idx = IndexedShape::new(shape);
+                    index.any(shape.bbox(), |i| s_idx.touches(&b_indexed[i]))
+                })
+                .collect()
+        };
         Ok(Self::from_normalized(output))
     }
 
@@ -236,7 +264,7 @@ impl Region {
     /// Connected components of a normalized region, including point contacts.
     pub fn component_labels(&self, limits: ResourceLimits) -> Result<Vec<usize>> {
         let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
-        let groups = touching_groups(&all, true, limits)?;
+        let groups = cluster(&all, 0, true, self.normalized, limits)?;
         let mut labels = vec![0; all.len()];
         for (root, i) in groups {
             labels[i] = root;
@@ -252,7 +280,7 @@ impl Region {
     /// Indices in the result refer to this pre-normalized region.
     pub fn components_on_normalized(&self, limits: ResourceLimits) -> Result<Vec<Component>> {
         let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
-        let groups = touching_groups(&all, true, limits)?;
+        let groups = cluster(&all, 0, true, self.normalized, limits)?;
         let mut components = Vec::new();
         for group in groups.chunk_by(|a, b| a.0 == b.0) {
             let mut component = Component {
@@ -301,39 +329,94 @@ fn groups(
     halo: i64,
     limits: ResourceLimits,
 ) -> Result<Vec<(usize, usize)>> {
-    cluster(all, halo, false, limits)
-}
-
-fn touching_groups(
-    all: &[(&Shape, usize)],
-    exact: bool,
-    limits: ResourceLimits,
-) -> Result<Vec<(usize, usize)>> {
-    cluster(all, 0, exact, limits)
+    cluster(all, halo, false, false, limits)
 }
 
 fn cluster(
     all: &[(&Shape, usize)],
     halo: i64,
     exact: bool,
+    boundary_only: bool,
     limits: ResourceLimits,
 ) -> Result<Vec<(usize, usize)>> {
     limits.memory_for(all.len(), 144)?;
     let index = SpatialIndex::new(all.iter().map(|(shape, _)| shape.bbox()));
+    let indexed: Option<Vec<IndexedShape<'_>>> = exact.then(|| {
+        if all.len() >= 128 {
+            all.par_iter().map(|(s, _)| IndexedShape::new(s)).collect()
+        } else {
+            all.iter().map(|(s, _)| IndexedShape::new(s)).collect()
+        }
+    });
     let mut components = DisjointSet::new(all.len());
-    let mut visits = 0usize;
-    for (i, (shape, _)) in all.iter().enumerate() {
-        index.visit(shape.bbox().expanded(halo, halo), |j| {
-            if j < i {
-                visits += 1;
-                // Bound dense coincident input before a quadratic scan dominates.
-                limits.memory_for(visits.div_ceil(16), 1)?;
-                if components.root(i) != components.root(j) && (!exact || shape.touches(all[j].0)) {
-                    components.union(i, j);
+    if all.len() >= 512 {
+        let visits = std::sync::atomic::AtomicUsize::new(0);
+        let pairs: Result<Vec<Vec<(usize, usize)>>> = all
+            .par_chunks(512)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * 512;
+                let mut local = Vec::new();
+                let mut local_visits = 0usize;
+                for (k, (shape, _)) in chunk.iter().enumerate() {
+                    let i = base + k;
+                    index.visit(shape.bbox().expanded(halo, halo), |j| {
+                        if j < i {
+                            local_visits += 1;
+                            if (local_visits & 63) == 0 {
+                                let total =
+                                    visits.fetch_add(64, std::sync::atomic::Ordering::Relaxed) + 64;
+                                limits.memory_for(total.div_ceil(16), 1)?;
+                            }
+                            if indexed.as_ref().is_none_or(|idx| {
+                                if boundary_only {
+                                    idx[i].boundaries_touch(&idx[j])
+                                } else {
+                                    idx[i].touches(&idx[j])
+                                }
+                            }) {
+                                local.push((i, j));
+                            }
+                        }
+                        Ok(())
+                    })?;
                 }
+                let rem = local_visits & 63;
+                if rem > 0 {
+                    let total = visits.fetch_add(rem, std::sync::atomic::Ordering::Relaxed) + rem;
+                    limits.memory_for(total.div_ceil(16), 1)?;
+                }
+                Ok(local)
+            })
+            .collect();
+        for batch in pairs? {
+            for (i, j) in batch {
+                components.union(i, j);
             }
-            Ok(())
-        })?;
+        }
+    } else {
+        let mut visits = 0usize;
+        for (i, (shape, _)) in all.iter().enumerate() {
+            index.visit(shape.bbox().expanded(halo, halo), |j| {
+                if j < i {
+                    visits += 1;
+                    // Bound dense coincident input before a quadratic scan dominates.
+                    limits.memory_for(visits.div_ceil(16), 1)?;
+                    if components.root(i) != components.root(j)
+                        && indexed.as_ref().is_none_or(|idx| {
+                            if boundary_only {
+                                idx[i].boundaries_touch(&idx[j])
+                            } else {
+                                idx[i].touches(&idx[j])
+                            }
+                        })
+                    {
+                        components.union(i, j);
+                    }
+                }
+                Ok(())
+            })?;
+        }
     }
     let mut ordered: Vec<_> = (0..all.len()).map(|i| (components.root(i), i)).collect();
     ordered.sort_unstable();
@@ -403,14 +486,80 @@ fn scan(
     }
     ys.sort_unstable();
     ys.dedup();
+    if events.len() >= 2048 && ys.len() >= 64 {
+        // Horizontal Y-band decomposition: exact for all orthogonal booleans because
+        // vertical edges clip cleanly onto disjoint Y-slabs, shrinking each sweep's
+        // segment tree and X-event density by ~B and parallelizing all B bands.
+        let num_bands = (ys.len() / 16).clamp(8, 64);
+        let y_max_idx = ys.len() - 1;
+        let mut cuts: Vec<i64> = Vec::with_capacity(num_bands + 1);
+        for b in 0..num_bands {
+            cuts.push(ys[b * y_max_idx / num_bands]);
+        }
+        cuts.push(ys[y_max_idx]);
+        cuts.dedup();
+        let bands = cuts.len() - 1;
+        let mut band_events: Vec<Vec<Event>> = vec![Vec::new(); bands];
+        for &e in &events {
+            let b0 = cuts.partition_point(|&c| c <= e.lo).saturating_sub(1);
+            let b1 = cuts.partition_point(|&c| c < e.hi).min(bands);
+            for b in b0..b1 {
+                let clo = e.lo.max(cuts[b]);
+                let chi = e.hi.min(cuts[b + 1]);
+                if clo < chi {
+                    band_events[b].push(Event {
+                        lo: clo,
+                        hi: chi,
+                        ..e
+                    });
+                }
+            }
+        }
+        let band_results: Result<Vec<Vec<BBox>>> = band_events
+            .into_par_iter()
+            .map(|mut ev| {
+                if ev.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut local_ys = Vec::with_capacity(ev.len() * 2);
+                for e in &ev {
+                    local_ys.push(e.lo);
+                    local_ys.push(e.hi);
+                }
+                local_ys.sort_unstable();
+                local_ys.dedup();
+                scan_band(&mut ev, &local_ys, operation, limits)
+            })
+            .collect();
+        let mut rectangles = Vec::new();
+        for mut batch in band_results? {
+            rectangles.append(&mut batch);
+        }
+        limits.shapes(rectangles.len())?;
+        limits.memory_for(rectangles.len(), 480)?;
+        return Ok(rectangles);
+    }
+    scan_band(&mut events, &ys, operation, limits)
+}
+
+fn scan_band(
+    events: &mut [Event],
+    ys: &[i64],
+    operation: Boolean,
+    limits: ResourceLimits,
+) -> Result<Vec<BBox>> {
+    if events.is_empty() || ys.len() < 2 {
+        return Ok(Vec::new());
+    }
     events.sort_unstable_by_key(|e| e.x);
     let mut cover = Cover::new(ys.len() - 1);
-    let mut previous = BTreeMap::<(i64, i64), BBox>::new();
-    let mut slab = Vec::new();
-    let mut rectangles = Vec::new();
+    let mut previous: Vec<BBox> = Vec::new();
+    let mut current: Vec<BBox> = Vec::new();
+    let mut slab: Vec<(i64, i64)> = Vec::new();
+    let mut rectangles: Vec<BBox> = Vec::new();
     let mut slices = events.chunk_by(|a, b| a.x == b.x).peekable();
-    while let Some(events) = slices.next() {
-        for &e in events {
+    while let Some(slice) = slices.next() {
+        for &e in slice {
             let lo = ys.partition_point(|y| *y < e.lo);
             let hi = ys.partition_point(|y| *y < e.hi);
             cover.update(1, 0, cover.len, lo..hi, e.side, e.delta);
@@ -418,23 +567,39 @@ fn scan(
         let Some(next) = slices.peek() else {
             break;
         };
-        let (x, right) = (events[0].x, next[0].x);
-        cover.intervals(1, 0, cover.len, operation, &ys, &mut slab);
-        let mut current = BTreeMap::new();
-        for (lo, hi) in slab.drain(..) {
-            let mut rect = previous
-                .remove(&(lo, hi))
-                .unwrap_or_else(|| BBox::new(x, lo, right, hi));
-            rect.max.x = right;
-            current.insert((lo, hi), rect);
+        let (x, right) = (slice[0].x, next[0].x);
+        slab.clear();
+        cover.intervals(1, 0, cover.len, operation, ys, &mut slab);
+        // Two-pointer linear merge of sorted `previous` and sorted `slab` (zero heap maps).
+        current.clear();
+        let mut pi = 0usize;
+        for &(lo, hi) in &slab {
+            while pi < previous.len()
+                && (previous[pi].min.y < lo
+                    || (previous[pi].min.y == lo && previous[pi].max.y < hi))
+            {
+                rectangles.push(previous[pi]);
+                pi += 1;
+            }
+            if pi < previous.len() && previous[pi].min.y == lo && previous[pi].max.y == hi {
+                let mut rect = previous[pi];
+                rect.max.x = right;
+                current.push(rect);
+                pi += 1;
+            } else {
+                current.push(BBox::new(x, lo, right, hi));
+            }
         }
-        rectangles.extend(previous.into_values());
-        previous = current;
+        while pi < previous.len() {
+            rectangles.push(previous[pi]);
+            pi += 1;
+        }
+        std::mem::swap(&mut previous, &mut current);
         let generated = rectangles.len() + previous.len();
         limits.shapes(generated)?;
         limits.memory_for(generated, 480)?;
     }
-    rectangles.extend(previous.into_values());
+    rectangles.extend(previous);
     Ok(rectangles)
 }
 
@@ -561,7 +726,11 @@ fn rectangle_edges(strips: &[BBox]) -> Vec<Edge> {
             ]
         })
         .collect();
-    events.sort_unstable();
+    if events.len() >= 4096 {
+        events.par_sort_unstable();
+    } else {
+        events.sort_unstable();
+    }
     let mut edges = Vec::new();
     for line in events.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let (vertical, fixed, mut start, _) = line[0];

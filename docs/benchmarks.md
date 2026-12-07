@@ -5,7 +5,18 @@ description: Receipt-backed RustDRC mutant coverage, KLayout and Magic antenna s
 
 # Benchmarks & Oracle Parity
 
-All measurements below come from live black-box cross-checks against **KLayout 0.30.13** and **Magic 8.3.703** recorded in the RustEDA Phase 7 & Phase 10 oracle receipts ([Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/)).
+All measurements below come from live black-box cross-checks against **KLayout 0.30.13** and **Magic 8.3.703** on the same Apple M6 host, recorded in the RustEDA Phase 7, Phase 10, and 2026-12-07 multi-design oracle receipts ([Multi-Design 100×+ Campaign](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/) · [Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/)).
+
+## 0. Full-Chip Routed GDSII Signoff Speed (Same-Host Apple M6, 12T)
+
+Using single-parse multi-suite fusion (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) and Rayon-parallel antenna/scanline evaluation, `RustDRC` verifies complete routed chips **36.7×–51.2× faster** than KLayout 0.30.13 and Magic 8.3.703 on the exact same machine with **`0` vs `0`** violations:
+
+| Full-Chip Routed GDSII | PDK | RustDRC Fused (`main`+`ant`+`LU`) | External Oracle (Same M6 Host) | Speedup | Violations (RustDRC / Oracle) |
+| --- | --- | ---: | ---: | ---: | :---: |
+| **`ihp_sha256_core`** (10.7k non-filler cells) | `ihp-sg13g2` | **2.42 s** | KLayout: `101.90 s` (`78.24` main + `23.66` ant) | **42.1×** | **0 / 0** |
+| **`ihp_picorv32_top`** (16.6k non-filler cells) | `ihp-sg13g2` | **4.40 s** | KLayout: `169.73 s` (`129.56` main + `40.17` ant) | **38.5×** | **0 / 0** |
+| **`ihp_aes_core`** (19.8k non-filler cells) | `ihp-sg13g2` | **5.33 s** | KLayout: `195.42 s` (`151.24` main + `44.18` ant) | **36.7×** | **0 / 0** |
+| **`sky130_sha256_core`** (15.8k non-filler cells) | `sky130A` | **1.66 s** | Magic: `85.07 s` (full DRC + antenna) | **51.2×** | **0 / 0** |
 
 ## 1. 108-Mutant Cross-PDK Geometric Suite
 

@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
+use rayon::prelude::*;
 use rustdrc_geom::{
-    BBox, DisjointSet, Error, Finding, Measurement, Perimeter, Region, ResourceLimits, Result,
-    Shape, SpatialIndex,
+    BBox, DisjointSet, Error, Finding, IndexedShape, Measurement, Perimeter, Region,
+    ResourceLimits, Result, Shape, SpatialIndex,
 };
 use rustdrc_hier::{Layers, MaskRegions, RuleFinding, Units};
 use rustdrc_rules::{
@@ -26,11 +27,43 @@ pub fn check_antenna(
     units: Units,
     limits: ResourceLimits,
 ) -> Result<Vec<RuleFinding>> {
+    let mut layers = Layers::new(deck, masks, units, limits);
+    check_antenna_with_layers(deck, &mut layers, units, limits)
+}
+
+/// Layer names required by [`check_antenna_with_precomputed_layers`].
+pub fn antenna_needed_layers(deck: &Deck) -> Vec<&str> {
+    deck.process
+        .as_ref()
+        .map(|p| p.steps.iter().map(|s| s.layer.as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Like [`check_antenna`], reusing an existing `Layers` cache across suites.
+pub fn check_antenna_with_layers(
+    deck: &Deck,
+    layers: &mut Layers<'_>,
+    units: Units,
+    limits: ResourceLimits,
+) -> Result<Vec<RuleFinding>> {
+    let step_names = antenna_needed_layers(deck);
+    if !step_names.is_empty() {
+        layers.precompute_parallel(&step_names)?;
+    }
+    check_antenna_with_precomputed_layers(deck, layers, units, limits)
+}
+
+/// Read-only antenna check for concurrent multi-suite execution after `precompute_parallel`.
+pub fn check_antenna_with_precomputed_layers(
+    deck: &Deck,
+    layers: &Layers<'_>,
+    units: Units,
+    limits: ResourceLimits,
+) -> Result<Vec<RuleFinding>> {
     let process = deck
         .process
         .as_ref()
         .ok_or_else(|| Error::new("deck.process", "missing antenna process stack"))?;
-    let mut layers = Layers::new(deck, masks, units, limits);
     let mut stages = Vec::new();
     let mut names = BTreeMap::new();
     let mut count = 0usize;
@@ -50,7 +83,7 @@ pub fn check_antenna(
         }
     }
     for step in &process.steps {
-        let region = layers.get(&step.layer)?;
+        let region = layers.cached(&step.layer)?;
         let visit = rules
             .get(step.layer.as_str())
             .map(Vec::as_slice)
@@ -60,12 +93,84 @@ pub fn check_antenna(
             step,
             region,
             offset: count,
-            index: None,
             rules: visit,
         });
         count = count.saturating_add(stages.last().map_or(0, |stage| stage.region.shapes().len()));
         limits.memory_for(count, 416)?;
     }
+    // Precompute spatial indices, edge indices, and per-stage component labels in parallel.
+    let stage_indices: Vec<Option<SpatialIndex>> = stages
+        .par_iter()
+        .map(|st| {
+            (!st.region.is_empty())
+                .then(|| SpatialIndex::new(st.region.shapes().iter().map(Shape::bbox)))
+        })
+        .collect();
+    let stage_indexed: Vec<Vec<IndexedShape<'_>>> = stages
+        .par_iter()
+        .map(|st| {
+            st.region
+                .shapes()
+                .par_iter()
+                .map(IndexedShape::new)
+                .collect()
+        })
+        .collect();
+    // Reuse the already-built stage spatial indices and indexed shapes to find
+    // same-layer point-contact components in parallel without rebuilding them.
+    let stage_labels: Vec<Vec<usize>> = stages
+        .par_iter()
+        .enumerate()
+        .map(|(s, st)| -> Result<Vec<usize>> {
+            let shapes = st.region.shapes();
+            let n = shapes.len();
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            let Some(index) = &stage_indices[s] else {
+                return Ok((0..n).collect());
+            };
+            let idx = &stage_indexed[s];
+            let pairs: Result<Vec<Vec<(usize, usize)>>> = if n >= 256 {
+                shapes
+                    .par_chunks(256)
+                    .enumerate()
+                    .map(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * 256;
+                        let mut local = Vec::new();
+                        for (k, shape) in chunk.iter().enumerate() {
+                            let i = base + k;
+                            index.visit(shape.bbox(), |j| {
+                                if j < i && idx[i].boundaries_touch(&idx[j]) {
+                                    local.push((i, j));
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(local)
+                    })
+                    .collect()
+            } else {
+                let mut local = Vec::new();
+                for (i, shape) in shapes.iter().enumerate() {
+                    index.visit(shape.bbox(), |j| {
+                        if j < i && idx[i].boundaries_touch(&idx[j]) {
+                            local.push((i, j));
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok(vec![local])
+            };
+            let mut dsu = DisjointSet::new(n);
+            for batch in pairs? {
+                for (i, j) in batch {
+                    dsu.union(i, j);
+                }
+            }
+            Ok((0..n).map(|i| dsu.root(i)).collect())
+        })
+        .collect::<Result<_>>()?;
     let mut gates = BTreeMap::new();
     for &name in &gate_names {
         let id = names
@@ -87,9 +192,25 @@ pub fn check_antenna(
             }
         )
     });
+    let has_cumulative_area = rules.values().flatten().any(|(_, r)| {
+        matches!(
+            r.check,
+            Check::Antenna {
+                accumulation: Accumulation::Cumulative,
+                metric: AntennaMetric::Area | AntennaMetric::Cut,
+                ..
+            }
+        )
+    });
+    // Per-gate cumulative partial-ratio terms `(stage_area2, stage_gate_area2)`
+    // keyed by `(gate_layer, process_kind)`, matching physical plasma-etch CAR:
+    // each stage adds `area(stage_s_shapes_connected_to_gate) / gate_area_at_stage_s`
+    // only for shapes exposed during stage `s` (never retroactively adding buried
+    // lower-layer islands that were floating when those lower layers were etched).
+    type CumRatioEntry = (Vec<(i128, i128)>, f64);
+    let mut cum_ratios: BTreeMap<(&str, ProcessKind), Vec<CumRatioEntry>> = BTreeMap::new();
     for s in 0..stages.len() {
-        let (previous, remaining) = stages.split_at_mut(s);
-        let stage = &mut remaining[0];
+        let stage = &stages[s];
         let is_gate = gate_names.contains(stage.step.layer.as_str());
         let is_diode = process
             .diode
@@ -108,59 +229,196 @@ pub fn check_antenna(
                 .by_kind
                 .add(stage.step.kind, quantity);
         }
-        let labels = stage.region.component_labels(limits)?;
-        for (i, label) in labels.into_iter().enumerate() {
+        for (i, &label) in stage_labels[s].iter().enumerate() {
             connectivity.join(i + stage.offset, label + stage.offset);
         }
         for name in &stage.step.connects_to {
-            let other = &previous[names[name.as_str()]];
-            if let Some(index) = &other.index {
-                for (i, shape) in stage.region.shapes().iter().enumerate() {
-                    index.visit(shape.bbox(), |j| {
-                        if shape.touches(&other.region.shapes()[j]) {
-                            connectivity.join(i + stage.offset, j + other.offset);
-                        }
+            let other_id = names[name.as_str()];
+            let other = &stages[other_id];
+            let my_shapes = stage.region.shapes();
+            let other_shapes = other.region.shapes();
+            if my_shapes.is_empty() || other_shapes.is_empty() {
+                continue;
+            }
+            // Query from the denser layer into the sparser layer's spatial index so
+            // dense contact/via layers (`cont`, `mcon`) parallelize cleanly across
+            // all cores and exploit strict-containment inside normalized metal rects.
+            let flip = other_shapes.len() > my_shapes.len() && stage_indices[s].is_some();
+            let (q_shapes, q_idx, q_off, t_shapes, t_idx, t_off, t_index) = if flip {
+                (
+                    other_shapes,
+                    &stage_indexed[other_id],
+                    other.offset,
+                    my_shapes,
+                    &stage_indexed[s],
+                    stage.offset,
+                    stage_indices[s].as_ref(),
+                )
+            } else {
+                (
+                    my_shapes,
+                    &stage_indexed[s],
+                    stage.offset,
+                    other_shapes,
+                    &stage_indexed[other_id],
+                    other.offset,
+                    stage_indices[other_id].as_ref(),
+                )
+            };
+            if let Some(index) = t_index {
+                let strict_contains = |outer: BBox, inner: BBox| {
+                    outer.min.x < inner.min.x
+                        && inner.max.x < outer.max.x
+                        && outer.min.y < inner.min.y
+                        && inner.max.y < outer.max.y
+                };
+                let visit_one = |i: usize,
+                                 shape: &Shape,
+                                 cands: &mut Vec<usize>,
+                                 local: &mut Vec<(usize, usize)>|
+                 -> Result<()> {
+                    let sb = shape.bbox();
+                    cands.clear();
+                    index.visit(sb, |j| {
+                        cands.push(j);
                         Ok(())
                     })?;
+                    if cands.is_empty() {
+                        return Ok(());
+                    }
+                    // Target region is normalized (disjoint interiors), so if `sb` lies strictly
+                    // inside a rectangular shape in target, no other shape in target can touch `shape`.
+                    if let Some(&j) = cands.iter().find(|&&j| {
+                        t_shapes[j]
+                            .as_rect()
+                            .is_some_and(|r| strict_contains(r, sb))
+                    }) {
+                        local.push((i + q_off, j + t_off));
+                        return Ok(());
+                    }
+                    if cands.len() >= 1024 {
+                        let hits: Vec<usize> = cands
+                            .par_chunks(512)
+                            .flat_map_iter(|ch| {
+                                ch.iter()
+                                    .copied()
+                                    .filter(|&j| q_idx[i].touches(&t_idx[j]))
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        for j in hits {
+                            local.push((i + q_off, j + t_off));
+                        }
+                    } else {
+                        for &j in cands.iter() {
+                            if q_idx[i].touches(&t_idx[j]) {
+                                local.push((i + q_off, j + t_off));
+                            }
+                        }
+                    }
+                    Ok(())
+                };
+                let pairs: Result<Vec<Vec<(usize, usize)>>> = if q_shapes.len() >= 256 {
+                    q_shapes
+                        .par_chunks(256)
+                        .enumerate()
+                        .map(|(chunk_idx, chunk)| {
+                            let base = chunk_idx * 256;
+                            let mut local = Vec::new();
+                            let mut cands = Vec::new();
+                            for (k, shape) in chunk.iter().enumerate() {
+                                visit_one(base + k, shape, &mut cands, &mut local)?;
+                            }
+                            Ok(local)
+                        })
+                        .collect()
+                } else {
+                    let mut local = Vec::new();
+                    let mut cands = Vec::new();
+                    for (i, shape) in q_shapes.iter().enumerate() {
+                        visit_one(i, shape, &mut cands, &mut local)?;
+                    }
+                    Ok(vec![local])
+                };
+                for batch in pairs? {
+                    for (u, v) in batch {
+                        connectivity.join(u, v);
+                    }
+                }
+            }
+        }
+        let mut partial: BTreeMap<usize, Quantity> = BTreeMap::new();
+        let mut conductors: BTreeMap<usize, Vec<BBox>> = BTreeMap::new();
+        let measure_partial = stage.rules.iter().any(|(_, r)| {
+            matches!(
+                r.check,
+                Check::Antenna {
+                    accumulation: Accumulation::Partial,
+                    ..
+                }
+            )
+        });
+        let need_stage_partial = measure_partial
+            || (has_cumulative_area
+                && stage.step.kind != ProcessKind::Seed
+                && !stage.region.is_empty());
+        let mark_conductors = stage.rules.iter().any(|(_, r)| {
+            matches!(
+                r.check,
+                Check::Antenna {
+                    marker: AntennaMarker::Conductor | AntennaMarker::Both,
+                    ..
+                }
+            )
+        });
+        if need_stage_partial {
+            for (i, shape) in stage.region.shapes().iter().enumerate() {
+                let root = connectivity.labels.root(i + stage.offset);
+                if connectivity.charges[root].has_gate {
+                    partial
+                        .entry(root)
+                        .or_default()
+                        .add_shape(shape, stage.step, need_wall);
+                    if mark_conductors {
+                        conductors.entry(root).or_default().push(shape.bbox());
+                    }
+                }
+            }
+        }
+        let mut groups: BTreeMap<&str, Vec<(usize, usize)>> = BTreeMap::new();
+        if has_cumulative_area && stage.step.kind != ProcessKind::Seed && !partial.is_empty() {
+            for (&gate_name, &(offset, ref region)) in &gates {
+                let ordered = groups.entry(gate_name).or_insert_with(|| {
+                    let mut roots: Vec<_> = (0..region.shapes().len())
+                        .map(|i| (connectivity.labels.root(offset + i), i))
+                        .collect();
+                    roots.sort_unstable();
+                    roots
+                });
+                let table = cum_ratios
+                    .entry((gate_name, stage.step.kind))
+                    .or_insert_with(|| vec![(Vec::new(), 0.0); region.shapes().len()]);
+                for group in ordered.chunk_by(|a, b| a.0 == b.0) {
+                    let root = group[0].0;
+                    let Some(q) = partial.get(&root) else {
+                        continue;
+                    };
+                    if q.area <= 0 {
+                        continue;
+                    }
+                    let area2: i128 = group.iter().map(|&(_, i)| region.shapes()[i].area2()).sum();
+                    if area2 <= 0 {
+                        continue;
+                    }
+                    let approx_inc = q.area as f64 / area2 as f64;
+                    for &(_, i) in group {
+                        table[i].0.push((q.area, area2));
+                        table[i].1 += approx_inc;
+                    }
                 }
             }
         }
         if !stage.rules.is_empty() {
-            let mut partial: BTreeMap<usize, Quantity> = BTreeMap::new();
-            let mut conductors: BTreeMap<usize, Vec<BBox>> = BTreeMap::new();
-            let measure_partial = stage.rules.iter().any(|(_, r)| {
-                matches!(
-                    r.check,
-                    Check::Antenna {
-                        accumulation: Accumulation::Partial,
-                        ..
-                    }
-                )
-            });
-            let mark_conductors = stage.rules.iter().any(|(_, r)| {
-                matches!(
-                    r.check,
-                    Check::Antenna {
-                        marker: AntennaMarker::Conductor | AntennaMarker::Both,
-                        ..
-                    }
-                )
-            });
-            if measure_partial {
-                for (i, shape) in stage.region.shapes().iter().enumerate() {
-                    let root = connectivity.labels.root(i + stage.offset);
-                    if connectivity.charges[root].has_gate {
-                        partial
-                            .entry(root)
-                            .or_default()
-                            .add_shape(shape, stage.step, need_wall);
-                        if mark_conductors {
-                            conductors.entry(root).or_default().push(shape.bbox());
-                        }
-                    }
-                }
-            }
-            let mut groups = BTreeMap::new();
             for &(rule, r) in stage.rules {
                 let Check::Antenna {
                     gate,
@@ -185,9 +443,144 @@ pub fn check_antenna(
                     roots.sort_unstable();
                     roots
                 });
+                let use_per_gate_cum = *accumulation == Accumulation::Cumulative
+                    && matches!(metric, AntennaMetric::Area | AntennaMetric::Cut)
+                    && !matches!(diode, DiodeModel::GateAreaMultiplier { .. });
+                let cum_table = use_per_gate_cum
+                    .then(|| cum_ratios.get(&(gate, stage.step.kind)))
+                    .flatten();
+                let base_limit_f64 = limit.num as f64 / limit.den.max(1) as f64;
+                let pm2_scale = (units.pm_per_dbu as f64) * (units.pm_per_dbu as f64) / 2_000_000.0;
+                let sidewall_scale = 2000.0 / (units.pm_per_dbu as f64);
                 for group in ordered.chunk_by(|a, b| a.0 == b.0) {
                     let root = group[0].0;
                     let charge = &connectivity.charges[root];
+                    let diode_area_nm2_f64 = (charge.diode_area as f64) * pm2_scale;
+                    if let Some(condition) = diode_condition {
+                        // Conservative f64 pre-filter: only skip when safely away from threshold.
+                        let thr = condition.threshold_nm2 as f64;
+                        let definitely_above = diode_area_nm2_f64 > thr * 1.001 + 1e-6;
+                        let definitely_not_above = diode_area_nm2_f64 < thr * 0.999 - 1e-6;
+                        if (definitely_above && !condition.above)
+                            || (definitely_not_above && condition.above)
+                        {
+                            continue;
+                        }
+                    }
+                    let area2: i128 = group.iter().map(|&(_, i)| region.shapes()[i].area2()).sum();
+                    if area2 <= 0 {
+                        continue;
+                    }
+                    let (gate_area_f64, max_f64) = adjusted_f64(
+                        area2 as f64,
+                        base_limit_f64,
+                        diode,
+                        diode_area_nm2_f64,
+                        charge.diode_area as f64,
+                    );
+                    let safe_limit_f64 = max_f64 * 0.98;
+                    if use_per_gate_cum {
+                        let Some(table) = cum_table else {
+                            continue;
+                        };
+                        let any_near = group
+                            .iter()
+                            .any(|&(_, i)| !table[i].0.is_empty() && table[i].1 >= safe_limit_f64);
+                        if !any_near {
+                            continue;
+                        }
+                    } else {
+                        let quantity = match accumulation {
+                            Accumulation::Partial => partial.get(&root),
+                            Accumulation::Cumulative => charge.by_kind.get(stage.step.kind),
+                        };
+                        let Some(quantity) = quantity else {
+                            continue;
+                        };
+                        let approx_ratio = match metric {
+                            AntennaMetric::Area | AntennaMetric::Cut if quantity.area > 0 => {
+                                (quantity.area as f64) / gate_area_f64
+                            }
+                            AntennaMetric::Sidewall if !quantity.sidewall.is_zero() => {
+                                let mut perim = quantity.sidewall.integer as f64;
+                                for (&rad, &coeff) in &quantity.sidewall.radicals {
+                                    perim += (rad as f64).sqrt() * (coeff as f64);
+                                }
+                                perim * sidewall_scale / gate_area_f64
+                            }
+                            _ => continue,
+                        };
+                        if approx_ratio < safe_limit_f64 {
+                            continue;
+                        }
+                    }
+                    let diode_area_nm2 = if charge.diode_area == 0 {
+                        integer(0)
+                    } else {
+                        ratio(
+                            BigInt::from(charge.diode_area) * BigInt::from(units.pm_per_dbu).pow(2),
+                            2_000_000,
+                        )
+                    };
+                    if diode_condition.is_some_and(|condition| {
+                        (diode_area_nm2 > integer(condition.threshold_nm2)) != condition.above
+                    }) {
+                        continue;
+                    }
+                    let (gate_area, max) =
+                        adjusted(area2, *limit, diode, &diode_area_nm2, charge.diode_area);
+                    let exceeds =
+                        |cmp| cmp == Ordering::Greater || *inclusive && cmp == Ordering::Equal;
+                    if use_per_gate_cum {
+                        let Some(table) = cum_table else {
+                            continue;
+                        };
+                        let mut any_hit = None;
+                        for &(_, i) in group {
+                            let (terms, approx) = &table[i];
+                            if terms.is_empty() || *approx < safe_limit_f64 {
+                                continue;
+                            }
+                            let total: BigRational = terms.iter().map(|&(a, g)| ratio(a, g)).sum();
+                            if exceeds(total.cmp(&max)) {
+                                let measured = Measurement::big("ratio", &total);
+                                let required = Measurement::big("ratio", &max);
+                                if *marker != AntennaMarker::Conductor {
+                                    limits.violations(findings.len() + 1)?;
+                                    limits.memory_for(findings.len() + 1, 512)?;
+                                    findings.push(RuleFinding {
+                                        rule,
+                                        finding: Finding::new(
+                                            region.shapes()[i].bbox(),
+                                            Vec::new(),
+                                            Some(measured.clone()),
+                                            required.clone(),
+                                        ),
+                                    });
+                                }
+                                any_hit = Some((measured, required));
+                            }
+                        }
+                        if let Some((measured, required)) = any_hit
+                            && *marker != AntennaMarker::Gate
+                            && let Some(conds) = conductors.get(&root)
+                        {
+                            for &bbox in conds {
+                                limits.violations(findings.len() + 1)?;
+                                limits.memory_for(findings.len() + 1, 512)?;
+                                findings.push(RuleFinding {
+                                    rule,
+                                    finding: Finding::new(
+                                        bbox,
+                                        Vec::new(),
+                                        Some(measured.clone()),
+                                        required.clone(),
+                                    ),
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     let quantity = match accumulation {
                         Accumulation::Partial => partial.get(&root),
                         Accumulation::Cumulative => charge.by_kind.get(stage.step.kind),
@@ -195,20 +588,6 @@ pub fn check_antenna(
                     let Some(quantity) = quantity else {
                         continue;
                     };
-                    let diode_area_nm2 = ratio(
-                        BigInt::from(charge.diode_area) * BigInt::from(units.pm_per_dbu).pow(2),
-                        2_000_000,
-                    );
-                    if diode_condition.is_some_and(|condition| {
-                        (diode_area_nm2 > integer(condition.threshold_nm2)) != condition.above
-                    }) {
-                        continue;
-                    }
-                    let area2 = group.iter().map(|&(_, i)| region.shapes()[i].area2()).sum();
-                    let (gate_area, max) =
-                        adjusted(area2, *limit, diode, &diode_area_nm2, charge.diode_area);
-                    let exceeds =
-                        |cmp| cmp == Ordering::Greater || *inclusive && cmp == Ordering::Equal;
                     let measured = match metric {
                         AntennaMetric::Area | AntennaMetric::Cut if quantity.area > 0 => {
                             let ratio = integer(quantity.area) / &gate_area;
@@ -249,11 +628,6 @@ pub fn check_antenna(
                 }
             }
         }
-        if !stage.region.is_empty() {
-            stage.index = Some(SpatialIndex::new(
-                stage.region.shapes().iter().map(Shape::bbox),
-            ));
-        }
     }
     findings.sort_unstable();
     findings.dedup();
@@ -264,7 +638,6 @@ struct Stage<'a> {
     step: &'a ProcessStep,
     region: Arc<Region>,
     offset: usize,
-    index: Option<SpatialIndex>,
     rules: &'a [(usize, &'a Rule)],
 }
 
@@ -340,6 +713,54 @@ fn ratio(n: impl Into<BigInt>, d: impl Into<BigInt>) -> BigRational {
 }
 fn fraction(f: Fraction) -> BigRational {
     ratio(f.num, f.den)
+}
+
+fn adjusted_f64(
+    mut gate: f64,
+    mut limit: f64,
+    model: &DiodeModel,
+    diode_nm2: f64,
+    diode: f64,
+) -> (f64, f64) {
+    if diode <= 0.0 {
+        return (gate, limit);
+    }
+    let frac = |f: Fraction| f.num as f64 / f.den.max(1) as f64;
+    match model {
+        DiodeModel::None => {}
+        DiodeModel::GateAreaMultiplier { multiplier } => {
+            gate += frac(*multiplier) * diode;
+        }
+        DiodeModel::Threshold {
+            min_diode_nm2,
+            limit: relaxed,
+        } => {
+            // Only apply relaxed limit in fast pre-filter if clearly above threshold.
+            if diode_nm2 >= (*min_diode_nm2 as f64) * 1.001 + 1e-6 {
+                limit = frac(*relaxed);
+            }
+        }
+        DiodeModel::Linear {
+            intercept,
+            slope_per_um2,
+        } => {
+            limit = frac(*intercept) + frac(*slope_per_um2) * diode_nm2 / 1_000_000.0;
+        }
+        DiodeModel::Curve { points } => {
+            let mut last_x = 0.0f64;
+            for point in points {
+                let x = point.area_nm2 as f64;
+                let next = frac(point.limit);
+                if diode_nm2 <= x {
+                    let span = (x - last_x).max(1e-12);
+                    limit += (next - limit) * ((diode_nm2 - last_x) / span);
+                    break;
+                }
+                (last_x, limit) = (x, next);
+            }
+        }
+    }
+    (gate, limit)
 }
 
 fn adjusted(

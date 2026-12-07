@@ -21,6 +21,7 @@ rustdrc [--device auto|cpu|gpu|metal|cuda] [--threads 0] [--format text|json] \
   --pdk <ihp-sg13g2|sky130A|gf180mcuD> \
   [--top <CELL>] \
   [--suite <main|antenna|density|latchup|all>] \
+  [--suite-out <suite>=<report.json>]... \
   [--deck <custom-deck.json>] \
   [--flat | --tile-dbu <DBU>] \
   [--out-rdb <markers.lyrdb>] \
@@ -28,7 +29,7 @@ rustdrc [--device auto|cpu|gpu|metal|cuda] [--threads 0] [--format text|json] \
   [--json] [--timing]
 ```
 
-(`--gds` is accepted as an alias for `--layout`; `--pdk` accepts case-insensitive short aliases `ihp`/`sg13g2`, `sky130`, `gf180`.)
+(`--gds` is accepted as an alias for `--layout`; `--pdk` accepts case-insensitive short aliases `ihp`/`sg13g2`, `sky130`, `gf180`. Repeatable `--suite-out <suite>=<path>` evaluates multiple suites—such as `main`, `antenna`, and `latchup`—in a single fused GDSII parse and geometry build, writing each suite's standalone JSON report atomically.)
 
 ### Resource Budget Flags
 

@@ -5,6 +5,7 @@ use num_rational::BigRational;
 use num_traits::{One, Zero};
 use serde::{Deserialize, Serialize};
 
+use crate::checks::IndexedShape;
 use crate::primitives::{big, cross, dot};
 use crate::{BBox, Edge, Error, Measurement, Point, RadicalTerm, Result, Shape};
 
@@ -129,10 +130,11 @@ pub(crate) fn box_gaps(a: BBox, b: BBox) -> (i128, i128) {
     (i128::from(x), i128::from(y))
 }
 
-pub(crate) fn separation(
-    a: &Shape,
-    b: &Shape,
+pub(crate) fn separation_indexed(
+    a: &IndexedShape<'_>,
+    b: &IndexedShape<'_>,
     metric: Metric,
+    distance: i64,
     max: i128,
 ) -> Option<(BigRational, Vec<Edge>)> {
     let metric_value = |x, y| {
@@ -142,43 +144,51 @@ pub(crate) fn separation(
             x * x + y * y
         }
     };
-    if metric != Metric::Projection && a.as_rect().is_some() && b.as_rect().is_some() {
-        let (x, y) = box_gaps(a.bbox(), b.bbox());
+    let sa = a.shape();
+    let sb = b.shape();
+    if metric != Metric::Projection && sa.as_rect().is_some() && sb.as_rect().is_some() {
+        let (x, y) = box_gaps(sa.bbox(), sb.bbox());
         return Some((big(metric_value(x, y)), Vec::new()));
     }
     if a.touches(b) {
         return Some((big(0), Vec::new()));
     }
-    let edges: Vec<_> = b
-        .edges()
-        .into_iter()
-        .map(|edge| (edge, edge.bbox()))
-        .collect();
     let mut integer = None::<(i128, [Edge; 2])>;
     let mut general = None::<(BigRational, [Edge; 2])>;
-    for x in a.edges() {
-        let xb = x.bbox();
-        for &(y, yb) in &edges {
-            let (dx, dy) = box_gaps(xb, yb);
-            let lower = metric_value(dx, dy);
-            if lower >= max || integer.is_some_and(|(best, _)| lower > best) {
-                continue;
+    let query_a = sb.bbox().expanded(distance, distance);
+    let mut consider = |x: Edge, y: Edge| {
+        let (dx, dy) = box_gaps(x.bbox(), y.bbox());
+        let lower = metric_value(dx, dy);
+        if lower >= max || integer.is_some_and(|(best, _)| lower > best) {
+            return;
+        }
+        if x.manhattan() && y.manhattan() {
+            if metric == Metric::Projection && !orthogonal_projection(x, y) {
+                return;
             }
-            if x.manhattan() && y.manhattan() {
-                if metric == Metric::Projection && !orthogonal_projection(x, y) {
-                    continue;
-                }
-                let candidate = (lower, sorted_pair(x, y));
-                if integer.is_none_or(|old| candidate < old) {
-                    integer = Some(candidate);
-                }
-            } else if let Some(value) = edge_distance(x, y, metric) {
-                let candidate = (value, sorted_pair(x, y));
-                if general.as_ref().is_none_or(|old| &candidate < old) {
-                    general = Some(candidate);
-                }
+            let candidate = (lower, sorted_pair(x, y));
+            if integer.is_none_or(|old| candidate < old) {
+                integer = Some(candidate);
+            }
+        } else if let Some(value) = edge_distance(x, y, metric) {
+            let candidate = (value, sorted_pair(x, y));
+            if general.as_ref().is_none_or(|old| &candidate < old) {
+                general = Some(candidate);
             }
         }
+    };
+    if b.has_edge_index() {
+        a.visit_edges(query_a, |x| {
+            let query_b = x.bbox().expanded(distance, distance);
+            b.visit_edges(query_b, |y| consider(x, y));
+        });
+    } else {
+        let b_edges: Vec<Edge> = sb.edges();
+        a.visit_edges(query_a, |x| {
+            for &y in &b_edges {
+                consider(x, y);
+            }
+        });
     }
     if let Some((n, edges)) = integer {
         let candidate = (big(n), edges);

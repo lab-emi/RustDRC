@@ -1,8 +1,9 @@
 use num_rational::BigRational;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::distance::{box_gaps, edge_distance, projection, separation, squared_over};
-use crate::primitives::{big, corner, dot, ring_edges};
+use crate::distance::{box_gaps, edge_distance, projection, separation_indexed, squared_over};
+use crate::primitives::{big, corner, cross, dot, ring_edges};
 use crate::{
     BBox, Boolean, Corner, Edge, Error, Finding, Measurement, Metric, Point, Region,
     ResourceLimits, Result, Shape, SpatialIndex,
@@ -72,29 +73,52 @@ pub fn check_min_width(
 ) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let target2 = Metric::Euclidean.target(min_width_dbu);
-    for shape in region.shapes() {
+    let shapes = region.shapes();
+    let check_one = |shape: &Shape| -> Result<Vec<Finding>> {
         let bbox = shape.bbox();
         if let Some(rect) = shape.as_rect() {
             let width = rect.width().min(rect.height());
             if width < min_width_dbu {
-                findings.push(Finding::new(
+                return Ok(vec![Finding::new(
                     bbox,
                     Vec::new(),
                     Some(measurement("dbu", width)),
                     measurement("dbu", min_width_dbu),
-                ))?;
+                )]);
             }
-            continue;
+            return Ok(Vec::new());
         }
-        boundary_gaps(shape, min_width_dbu, true, |a, b, d2| {
-            findings.push(distance_finding(
-                a.bbox().union(b.bbox()),
-                vec![a, b],
-                Metric::Euclidean,
-                &d2,
-                &target2,
-            ))
-        })?;
+        boundary_gaps_vec(shape, min_width_dbu, true, &target2)
+    };
+    if shapes.len() >= 256 {
+        let batches: Result<Vec<Vec<Finding>>> = shapes
+            .par_chunks(256)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                for shape in chunk {
+                    local.extend(check_one(shape)?);
+                }
+                Ok(local)
+            })
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else if shapes.len() >= 64 {
+        let batches: Result<Vec<Vec<Finding>>> = shapes.par_iter().map(check_one).collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for shape in shapes {
+            for f in check_one(shape)? {
+                findings.push(f)?;
+            }
+        }
     }
     Ok(findings.items)
 }
@@ -106,36 +130,53 @@ pub fn check_notch(
 ) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let target2 = Metric::Euclidean.target(min_notch_dbu);
-    for shape in region
+    let non_rects: Vec<&Shape> = region
         .shapes()
         .iter()
         .filter(|shape| shape.as_rect().is_none())
-    {
-        boundary_gaps(shape, min_notch_dbu, false, |a, b, d2| {
-            findings.push(distance_finding(
-                a.bbox().union(b.bbox()),
-                vec![a, b],
-                Metric::Euclidean,
-                &d2,
-                &target2,
-            ))
-        })?;
+        .collect();
+    if non_rects.len() >= 32 {
+        let batches: Result<Vec<Vec<Finding>>> = non_rects
+            .par_iter()
+            .map(|shape| boundary_gaps_vec(shape, min_notch_dbu, false, &target2))
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for shape in non_rects {
+            for f in boundary_gaps_vec(shape, min_notch_dbu, false, &target2)? {
+                findings.push(f)?;
+            }
+        }
     }
     Ok(findings.items)
 }
 
-fn boundary_gaps(
+fn boundary_gaps_vec(
     shape: &Shape,
     gap: i64,
     inside: bool,
-    mut emit: impl FnMut(Edge, Edge, BigRational) -> Result<()>,
-) -> Result<()> {
-    let edges = shape.edges();
+    target2_rat: &BigRational,
+) -> Result<Vec<Finding>> {
+    let indexed = IndexedShape::new(shape);
+    let owned_edges;
+    let owned_index;
+    let (edges, index): (&[Edge], &SpatialIndex) =
+        if let Some((e, idx)) = indexed.edge_index.as_ref() {
+            (e.as_slice(), idx)
+        } else {
+            owned_edges = shape.edges();
+            owned_index = SpatialIndex::new(owned_edges.iter().map(|e| e.bbox()));
+            (&owned_edges, &owned_index)
+        };
     let manhattan = edges.iter().all(|edge| edge.manhattan());
     let target2 = i128::from(gap) * i128::from(gap);
     let target = big(target2);
-    let index = SpatialIndex::new(edges.iter().map(|e| e.bbox()));
-    for (i, &a) in edges.iter().enumerate() {
+    let eval_edge = |i: usize, a: Edge| -> Result<Vec<Finding>> {
+        let mut local = Vec::new();
         index.visit(a.bbox().expanded(gap, gap), |j| {
             if j <= i {
                 return Ok(());
@@ -147,18 +188,30 @@ fn boundary_gaps(
             if manhattan {
                 if let Some((d, lo, hi)) = orthogonal_gap(a, b, inside)
                     && i128::from(d).pow(2) < target2
-                    && visible_orthogonal_chord(shape, &edges, a, b, lo, hi, inside)
+                    && visible_orthogonal_chord(&indexed, edges, index, a, b, lo, hi, inside)
                 {
-                    emit(a, b, big(i128::from(d).pow(2)))?;
+                    local.push(distance_finding(
+                        a.bbox().union(b.bbox()),
+                        vec![a, b],
+                        Metric::Euclidean,
+                        &big(i128::from(d).pow(2)),
+                        target2_rat,
+                    ));
                 }
             } else if crate::primitives::cross(a.vector(), b.vector()) == 0 {
                 if let Some((d, _)) = projection(a, b)
                     && d < target
                     && d > big(0)
                     && (a.side(b.start) > 0) == inside
-                    && visible_parallel_chord(shape, &edges, a, b, inside)
+                    && visible_parallel_chord(shape, edges, a, b, inside)
                 {
-                    emit(a, b, d)?;
+                    local.push(distance_finding(
+                        a.bbox().union(b.bbox()),
+                        vec![a, b],
+                        Metric::Euclidean,
+                        &d,
+                        target2_rat,
+                    ));
                 }
             } else if a.end == b.start || b.end == a.start {
                 let turn = if a.end == b.start {
@@ -167,15 +220,48 @@ fn boundary_gaps(
                     corner(b.start, b.end, a.end)
                 };
                 if (inside && turn == Corner::Convex) || (!inside && turn == Corner::Concave) {
-                    emit(a, b, big(0))?;
+                    local.push(distance_finding(
+                        a.bbox().union(b.bbox()),
+                        vec![a, b],
+                        Metric::Euclidean,
+                        &big(0),
+                        target2_rat,
+                    ));
                 }
-            } else if let Some(d) = visible_nonparallel_gap(shape, &edges, a, b, inside, &target) {
-                emit(a, b, d)?;
+            } else if let Some(d) = visible_nonparallel_gap(shape, edges, a, b, inside, &target) {
+                local.push(distance_finding(
+                    a.bbox().union(b.bbox()),
+                    vec![a, b],
+                    Metric::Euclidean,
+                    &d,
+                    target2_rat,
+                ));
             }
             Ok(())
         })?;
+        Ok(local)
+    };
+    if edges.len() >= 256 {
+        let batches: Result<Vec<Vec<Finding>>> = edges
+            .par_chunks(256)
+            .enumerate()
+            .map(|(chunk_idx, chunk)| {
+                let base = chunk_idx * 256;
+                let mut local = Vec::new();
+                for (k, &a) in chunk.iter().enumerate() {
+                    local.extend(eval_edge(base + k, a)?);
+                }
+                Ok(local)
+            })
+            .collect();
+        Ok(batches?.into_iter().flatten().collect())
+    } else {
+        let mut out = Vec::new();
+        for (i, &a) in edges.iter().enumerate() {
+            out.extend(eval_edge(i, a)?);
+        }
+        Ok(out)
     }
-    Ok(())
 }
 
 fn orthogonal_gap(a: Edge, b: Edge, inside: bool) -> Option<(i64, i64, i64)> {
@@ -204,9 +290,11 @@ fn orthogonal_gap(a: Edge, b: Edge, inside: bool) -> Option<(i64, i64, i64)> {
     (hi > lo).then_some((d, lo, hi))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visible_orthogonal_chord(
-    shape: &Shape,
+    indexed: &IndexedShape<'_>,
     edges: &[Edge],
+    index: &SpatialIndex,
     a: Edge,
     b: Edge,
     lo: i64,
@@ -221,26 +309,33 @@ fn visible_orthogonal_chord(
         normal(a.start).max(normal(b.start)),
     );
     let fixed2 = i128::from(p0) + i128::from(p1);
+    let query = if horizontal {
+        BBox::new(lo, p0, hi, p1)
+    } else {
+        BBox::new(p0, lo, p1, hi)
+    };
     let mut blockers = Vec::new();
-    for e in edges {
-        if *e == a || *e == b {
-            continue;
+    let _ = index.visit(query, |k| {
+        let e = edges[k];
+        if e == a || e == b {
+            return Ok(());
         }
         let (n0, n1) = (normal(e.start), normal(e.end));
         if n0.max(n1) <= p0 || n0.min(n1) >= p1 {
-            continue;
+            return Ok(());
         }
         let (t0, t1) = (tangent(e.start), tangent(e.end));
         let (l, r) = (t0.min(t1).max(lo), t0.max(t1).min(hi));
         if l <= r {
             blockers.push((l, r));
         }
-    }
+        Ok(())
+    });
     blockers.sort_unstable();
     let test = |l, r| {
         let u = i128::from(l) + i128::from(r);
         let (x, y) = if horizontal { (u, fixed2) } else { (fixed2, u) };
-        shape.contains_twice(x, y) == inside
+        indexed.contains_twice(x, y) == inside
     };
     let mut cursor = lo;
     for (l, r) in blockers {
@@ -415,10 +510,19 @@ pub fn check_spacing_with_labels(
             "spacing labels must cover every shape",
         ));
     }
-    spacing(region, region, true, distance, metric, limits, |i, j| {
-        let same = labels.is_some_and(|labels| labels[i] == labels[j]);
-        mode == SameNetMode::Any || (mode == SameNetMode::SameNet) == same
-    })
+    spacing(
+        region,
+        region,
+        true,
+        false,
+        distance,
+        metric,
+        limits,
+        |i, j| {
+            let same = labels.is_some_and(|labels| labels[i] == labels[j]);
+            mode == SameNetMode::Any || (mode == SameNetMode::SameNet) == same
+        },
+    )
 }
 
 pub fn check_two_layer_spacing(
@@ -439,19 +543,28 @@ pub fn check_two_layer_spacing_filtered(
     allow_interaction: bool,
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
-    spacing(a, b, false, min_space_dbu, metric, limits, |i, j| {
-        !allow_interaction || !a.shapes()[i].touches(&b.shapes()[j])
-    })
+    spacing(
+        a,
+        b,
+        false,
+        allow_interaction,
+        min_space_dbu,
+        metric,
+        limits,
+        |_, _| true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spacing(
     a: &Region,
     b: &Region,
     same_layer: bool,
+    skip_touching: bool,
     distance: i64,
     metric: Metric,
     limits: ResourceLimits,
-    filter: impl Fn(usize, usize) -> bool,
+    filter: impl Fn(usize, usize) -> bool + Sync,
 ) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let target = metric.target(distance);
@@ -462,35 +575,126 @@ fn spacing(
         d * d
     };
     limits.memory_for(b.shapes().len(), 128)?;
-    let index = SpatialIndex::new(b.shapes().iter().map(Shape::bbox));
-    for (i, x) in a.shapes().iter().enumerate() {
+    let a_shapes = a.shapes();
+    let b_shapes = b.shapes();
+    let index = SpatialIndex::new(b_shapes.iter().map(Shape::bbox));
+    let a_all_rect = a_shapes.iter().all(|s| s.as_rect().is_some());
+    let b_all_rect = if same_layer {
+        a_all_rect
+    } else {
+        b_shapes.iter().all(|s| s.as_rect().is_some())
+    };
+    let need_indexed = !(a_all_rect && b_all_rect && metric != Metric::Projection);
+    let a_indexed: Vec<IndexedShape<'_>> = if !need_indexed {
+        Vec::new()
+    } else if a_shapes.len() >= 64 {
+        a_shapes.par_iter().map(IndexedShape::new).collect()
+    } else {
+        a_shapes.iter().map(IndexedShape::new).collect()
+    };
+    let b_indexed_owned: Option<Vec<IndexedShape<'_>>> = (need_indexed && !same_layer).then(|| {
+        if b_shapes.len() >= 64 {
+            b_shapes.par_iter().map(IndexedShape::new).collect()
+        } else {
+            b_shapes.iter().map(IndexedShape::new).collect()
+        }
+    });
+    let b_indexed: &[IndexedShape<'_>] = b_indexed_owned.as_deref().unwrap_or(&a_indexed);
+    let eval_one_into = |i: usize, local: &mut Vec<Finding>| -> Result<()> {
+        let x = &a_shapes[i];
         index.visit(x.bbox().expanded(distance, distance), |j| {
             if same_layer && j <= i || !filter(i, j) {
                 return Ok(());
             }
-            let y = &b.shapes()[j];
+            let y = &b_shapes[j];
             let (dx, dy) = box_gaps(x.bbox(), y.bbox());
-            if (if metric == Metric::Manhattan {
+            let gap_int = if metric == Metric::Manhattan {
                 dx + dy
             } else {
                 dx * dx + dy * dy
-            }) >= target_int
-            {
+            };
+            if gap_int >= target_int {
                 return Ok(());
             }
-            if let Some((actual, edges)) = separation(x, y, metric, target_int)
+            if !need_indexed {
+                if skip_touching && dx == 0 && dy == 0 {
+                    return Ok(());
+                }
+                let xi = IndexedShape::new(x);
+                let yi = IndexedShape::new(y);
+                if let Some((actual, edges)) =
+                    separation_indexed(&xi, &yi, metric, distance, target_int)
+                    && actual < target
+                {
+                    local.push(distance_finding(
+                        x.bbox().union(y.bbox()),
+                        edges,
+                        metric,
+                        &actual,
+                        &target,
+                    ));
+                }
+                return Ok(());
+            }
+            let xi = &a_indexed[i];
+            let yi = &b_indexed[j];
+            if skip_touching && xi.touches(yi) {
+                return Ok(());
+            }
+            if let Some((actual, edges)) = separation_indexed(xi, yi, metric, distance, target_int)
                 && actual < target
             {
-                findings.push(distance_finding(
+                local.push(distance_finding(
                     x.bbox().union(y.bbox()),
                     edges,
                     metric,
                     &actual,
                     &target,
-                ))?;
+                ));
             }
             Ok(())
         })?;
+        Ok(())
+    };
+    if a_shapes.len() >= 512 {
+        let batches: Result<Vec<Vec<Finding>>> = (0..a_shapes.len())
+            .into_par_iter()
+            .chunks(512)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                for i in chunk {
+                    eval_one_into(i, &mut local)?;
+                }
+                Ok(local)
+            })
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else if a_shapes.len() >= 64 {
+        let batches: Result<Vec<Vec<Finding>>> = (0..a_shapes.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut local = Vec::new();
+                eval_one_into(i, &mut local)?;
+                Ok(local)
+            })
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for i in 0..a_shapes.len() {
+            let mut local = Vec::new();
+            eval_one_into(i, &mut local)?;
+            for f in local {
+                findings.push(f)?;
+            }
+        }
     }
     Ok(findings.items)
 }
@@ -504,62 +708,282 @@ pub fn check_wide_metal_spacing(
 ) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let distance = Metric::Projection.target(min_space_dbu);
-    let width = Metric::Projection.target(wide_width_dbu);
     let run = Metric::Projection.target(wide_length_dbu);
-    let index = SpatialIndex::new(region.shapes().iter().map(Shape::bbox));
-    for (i, a) in region.shapes().iter().enumerate() {
-        index.visit(a.bbox().expanded(min_space_dbu, min_space_dbu), |j| {
-            if j < i {
-                return Ok(());
-            }
-            let b = &region.shapes()[j];
-            let b_edges = b.edges();
-            for (p, x) in a.edges().into_iter().enumerate() {
-                for (q, &y) in b_edges.iter().enumerate() {
+    let shapes = region.shapes();
+    let indexed: Vec<IndexedShape<'_>> = shapes.par_iter().map(IndexedShape::new).collect();
+    let index = SpatialIndex::new(shapes.iter().map(Shape::bbox));
+    let per_shape: Result<Vec<Vec<Finding>>> = shapes
+        .par_iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let mut local = Vec::new();
+            let a_edges_owned;
+            let a_edges_slice: &[Edge] = if let Some((edges, _)) = &indexed[i].edge_index {
+                edges.as_slice()
+            } else {
+                a_edges_owned = a.edges();
+                &a_edges_owned
+            };
+            index.visit(a.bbox().expanded(min_space_dbu, min_space_dbu), |j| {
+                if j < i {
+                    return Ok(());
+                }
+                let b = &shapes[j];
+                let query_a = b.bbox().expanded(min_space_dbu, min_space_dbu);
+                let query_b = a.bbox().expanded(min_space_dbu, min_space_dbu);
+                let mut check_pair = |p: usize, x: Edge, q: usize, y: Edge| {
                     if i == j && p >= q || dot(x.vector(), y.vector()) >= 0 || x.side(y.start) >= 0
                     {
-                        continue;
+                        return;
                     }
                     if let Some((gap, prl)) = projection(x, y)
                         && gap < distance
                         && prl >= run
-                        && (has_width(a, x, &width, &run) || has_width(b, y, &width, &run))
+                        && (has_wide_body(&indexed[i], x, y, wide_width_dbu, wide_length_dbu)
+                            || has_wide_body(&indexed[j], y, x, wide_width_dbu, wide_length_dbu))
                     {
-                        findings.push(distance_finding(
+                        local.push(distance_finding(
                             x.bbox().union(y.bbox()),
                             vec![x, y],
                             Metric::Projection,
                             &gap,
                             &distance,
-                        ))?;
+                        ));
+                    }
+                };
+                if let Some((b_edges_all, b_idx)) = &indexed[j].edge_index {
+                    let mut nearby_b = Vec::new();
+                    b_idx.visit(query_b, |q| {
+                        nearby_b.push((q, b_edges_all[q]));
+                        Ok(())
+                    })?;
+                    if nearby_b.is_empty() {
+                        return Ok(());
+                    }
+                    if let Some((_, a_idx)) = &indexed[i].edge_index {
+                        a_idx.visit(query_a, |p| {
+                            let x = a_edges_slice[p];
+                            let x_query = x.bbox().expanded(min_space_dbu, min_space_dbu);
+                            for &(q, y) in &nearby_b {
+                                if y.bbox().touches(x_query) {
+                                    check_pair(p, x, q, y);
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        for (p, &x) in a_edges_slice.iter().enumerate() {
+                            if !x.bbox().touches(query_a) {
+                                continue;
+                            }
+                            let x_query = x.bbox().expanded(min_space_dbu, min_space_dbu);
+                            for &(q, y) in &nearby_b {
+                                if y.bbox().touches(x_query) {
+                                    check_pair(p, x, q, y);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let b_edges = b.edges();
+                    if let Some((_, a_idx)) = &indexed[i].edge_index {
+                        a_idx.visit(query_a, |p| {
+                            let x = a_edges_slice[p];
+                            let x_query = x.bbox().expanded(min_space_dbu, min_space_dbu);
+                            for (q, &y) in b_edges.iter().enumerate() {
+                                if y.bbox().touches(x_query) {
+                                    check_pair(p, x, q, y);
+                                }
+                            }
+                            Ok(())
+                        })?;
+                    } else {
+                        for (p, &x) in a_edges_slice.iter().enumerate() {
+                            if !x.bbox().touches(query_a) {
+                                continue;
+                            }
+                            for (q, &y) in b_edges.iter().enumerate() {
+                                check_pair(p, x, q, y);
+                            }
+                        }
                     }
                 }
-            }
-            Ok(())
-        })?;
+                Ok(())
+            })?;
+            Ok(local)
+        })
+        .collect();
+    for batch in per_shape? {
+        for finding in batch {
+            findings.push(finding)?;
+        }
     }
     Ok(findings.items)
 }
 
-fn has_width(shape: &Shape, edge: Edge, width: &BigRational, run: &BigRational) -> bool {
-    if let Some(rect) = shape.as_rect() {
-        let n = if edge.horizontal() {
-            rect.height()
+/// Checks whether `shape` genuinely has an interior solid wide body of depth >= `wide_width_dbu`
+/// and along-edge extent >= `max(wide_width_dbu, wide_length_dbu)` covering the facing overlap
+/// where `edge` faces `other`. Requiring along-edge extent >= `wide_width_dbu` ensures a narrow
+/// wire's short end-cap never falsely matches a wide-metal rule when `wide_length_dbu == 0`.
+fn has_wide_body(
+    indexed: &IndexedShape<'_>,
+    edge: Edge,
+    other: Edge,
+    wide_width_dbu: i64,
+    wide_length_dbu: i64,
+) -> bool {
+    let min_body_len = wide_length_dbu.max(wide_width_dbu);
+    if let Some(rect) = indexed.shape.as_rect() {
+        let (width, length) = if edge.horizontal() {
+            (rect.height(), rect.width())
         } else {
-            rect.width()
+            (rect.width(), rect.height())
         };
-        return big(i128::from(n) * i128::from(n)) >= *width;
+        return width >= wide_width_dbu && length >= min_body_len;
     }
-    // Consider the nearest facing boundary in the prismatic run.
-    shape
-        .edges()
-        .into_iter()
-        .filter(|b| dot(edge.vector(), b.vector()) < 0 && edge.side(b.start) > 0)
-        .filter_map(|b| projection(edge, b))
-        .filter(|(_, span)| span >= run)
-        .map(|(d, _)| d)
-        .min()
-        .is_some_and(|d| d >= *width)
+    if edge.horizontal() {
+        let e0 = edge.start.x.min(edge.end.x);
+        let e1 = edge.start.x.max(edge.end.x);
+        let ov0 = e0.max(other.start.x.min(other.end.x));
+        let ov1 = e1.min(other.start.x.max(other.end.x));
+        if e1 - e0 < min_body_len || ov1 <= ov0 || ov1 - ov0 < wide_length_dbu {
+            return false;
+        }
+        let scan0 = e0.max(ov0.saturating_sub(min_body_len));
+        let scan1 = e1.min(ov1.saturating_add(min_body_len));
+        if scan1 - scan0 < min_body_len {
+            return false;
+        }
+        // Inward normal is to the left of directed edge (CCW outer shell, CW hole).
+        let y = edge.start.y;
+        let slab = if edge.end.x > edge.start.x {
+            BBox::new(scan0, y, scan1, y + wide_width_dbu)
+        } else {
+            BBox::new(scan0, y - wide_width_dbu, scan1, y)
+        };
+        if indexed.contains_box(slab) {
+            return true;
+        }
+        // Collect x-intervals blocked by any edge of `shape` crossing the open slab.
+        let mut blocked: Vec<(i64, i64)> = Vec::new();
+        indexed.visit_edges(slab, |e| {
+            if crosses_open_box(e, slab) {
+                let b = e.bbox();
+                let bx0 = b.min.x.max(scan0);
+                let bx1 = b.max.x.min(scan1);
+                if bx0 <= bx1 {
+                    blocked.push((bx0, bx1));
+                }
+            }
+        });
+        let mid_y2 = i128::from(slab.min.y) + i128::from(slab.max.y);
+        has_unblocked_wide_run(
+            scan0,
+            scan1,
+            ov0,
+            ov1,
+            min_body_len,
+            wide_length_dbu,
+            &mut blocked,
+            |u0, u1| indexed.contains_twice(i128::from(u0) + i128::from(u1), mid_y2),
+        )
+    } else if edge.vertical() {
+        let e0 = edge.start.y.min(edge.end.y);
+        let e1 = edge.start.y.max(edge.end.y);
+        let ov0 = e0.max(other.start.y.min(other.end.y));
+        let ov1 = e1.min(other.start.y.max(other.end.y));
+        if e1 - e0 < min_body_len || ov1 <= ov0 || ov1 - ov0 < wide_length_dbu {
+            return false;
+        }
+        let scan0 = e0.max(ov0.saturating_sub(min_body_len));
+        let scan1 = e1.min(ov1.saturating_add(min_body_len));
+        if scan1 - scan0 < min_body_len {
+            return false;
+        }
+        // Inward normal is to the left of directed edge: upward (+y) -> left (-x).
+        let x = edge.start.x;
+        let slab = if edge.end.y > edge.start.y {
+            BBox::new(x - wide_width_dbu, scan0, x, scan1)
+        } else {
+            BBox::new(x, scan0, x + wide_width_dbu, scan1)
+        };
+        if indexed.contains_box(slab) {
+            return true;
+        }
+        let mut blocked: Vec<(i64, i64)> = Vec::new();
+        indexed.visit_edges(slab, |e| {
+            if crosses_open_box(e, slab) {
+                let b = e.bbox();
+                let by0 = b.min.y.max(scan0);
+                let by1 = b.max.y.min(scan1);
+                if by0 <= by1 {
+                    blocked.push((by0, by1));
+                }
+            }
+        });
+        let mid_x2 = i128::from(slab.min.x) + i128::from(slab.max.x);
+        has_unblocked_wide_run(
+            scan0,
+            scan1,
+            ov0,
+            ov1,
+            min_body_len,
+            wide_length_dbu,
+            &mut blocked,
+            |u0, u1| indexed.contains_twice(mid_x2, i128::from(u0) + i128::from(u1)),
+        )
+    } else {
+        // Non-Manhattan fallback: check nearest facing edge inside the polygon.
+        let width = Metric::Projection.target(wide_width_dbu);
+        let run = Metric::Projection.target(min_body_len);
+        indexed
+            .shape
+            .edges()
+            .into_iter()
+            .filter(|b| dot(edge.vector(), b.vector()) < 0 && edge.side(b.start) > 0)
+            .filter_map(|b| projection(edge, b))
+            .filter(|(_, span)| *span >= run)
+            .map(|(d, _)| d)
+            .min()
+            .is_some_and(|d| d >= width)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn has_unblocked_wide_run(
+    start: i64,
+    end: i64,
+    ov0: i64,
+    ov1: i64,
+    min_body_len: i64,
+    min_overlap: i64,
+    blocked: &mut [(i64, i64)],
+    contains_mid: impl Fn(i64, i64) -> bool,
+) -> bool {
+    let qualifies = |u0: i64, u1: i64| -> bool {
+        if u1 - u0 < min_body_len {
+            return false;
+        }
+        let o0 = u0.max(ov0);
+        let o1 = u1.min(ov1);
+        let overlap_ok = if min_overlap > 0 {
+            o1 - o0 >= min_overlap
+        } else {
+            o1 > o0
+        };
+        overlap_ok && contains_mid(u0, u1)
+    };
+    blocked.sort_unstable();
+    let mut cursor = start;
+    for &(b0, b1) in blocked.iter() {
+        if b0 > cursor && qualifies(cursor, b0) {
+            return true;
+        }
+        if b1 > cursor {
+            cursor = b1;
+        }
+    }
+    end > cursor && qualifies(cursor, end)
 }
 
 pub fn eol_edges(shape: &Shape, eol_width_dbu: i64) -> Vec<Edge> {
@@ -620,16 +1044,24 @@ pub fn check_eol_spacing_with_run(
     let required_run = Metric::Euclidean.target(min_prl_dbu);
     let within = Metric::Euclidean.target(eol_within_dbu);
     let halo = eol_space_dbu.max(eol_within_dbu);
-    let index = SpatialIndex::new(region.shapes().iter().map(Shape::bbox));
-    for (i, shape) in region.shapes().iter().enumerate() {
+    let shapes = region.shapes();
+    let index = SpatialIndex::new(shapes.iter().map(Shape::bbox));
+    let indexed: Vec<IndexedShape<'_>> = if shapes.len() >= 64 {
+        shapes.par_iter().map(IndexedShape::new).collect()
+    } else {
+        shapes.iter().map(IndexedShape::new).collect()
+    };
+    let eval_shape = |i: usize, shape: &Shape| -> Result<Vec<Finding>> {
+        let mut local = Vec::new();
         for edge in eol_edges(shape, eol_width_dbu) {
-            index.visit(edge.bbox().expanded(halo, halo), |j| {
-                for other in region.shapes()[j].edges() {
+            let query = edge.bbox().expanded(halo, halo);
+            index.visit(query, |j| {
+                indexed[j].visit_edges(query, |other| {
                     if i == j && edge.touches(other) {
-                        continue;
+                        return;
                     }
                     if edge.side(other.start) >= 0 && edge.side(other.end) >= 0 {
-                        continue;
+                        return;
                     }
                     let v = edge.vector();
                     let p = dot(v, edge.start.vector_to(other.start));
@@ -637,13 +1069,13 @@ pub fn check_eol_spacing_with_run(
                     let len = edge.length_squared();
                     let outside_projected = (-p.max(q)).max(p.min(q) - len).max(0);
                     if squared_over(outside_projected, len) > within {
-                        continue;
+                        return;
                     }
                     let parallel = projection(edge, other);
                     if min_prl_dbu > 0
                         && parallel.as_ref().is_none_or(|(_, run)| *run < required_run)
                     {
-                        continue;
+                        return;
                     }
                     let gap = if let Some((distance, _)) = parallel {
                         distance
@@ -656,17 +1088,36 @@ pub fn check_eol_spacing_with_run(
                         edge_distance(edge, other, Metric::Euclidean).unwrap_or_default()
                     };
                     if gap < threshold {
-                        findings.push(distance_finding(
+                        local.push(distance_finding(
                             edge.bbox().union(other.bbox()),
                             vec![edge, other],
                             Metric::Euclidean,
                             &gap,
                             &threshold,
-                        ))?;
+                        ));
                     }
-                }
+                });
                 Ok(())
             })?;
+        }
+        Ok(local)
+    };
+    if shapes.len() >= 64 {
+        let batches: Result<Vec<Vec<Finding>>> = shapes
+            .par_iter()
+            .enumerate()
+            .map(|(i, s)| eval_shape(i, s))
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for (i, shape) in shapes.iter().enumerate() {
+            for f in eval_shape(i, shape)? {
+                findings.push(f)?;
+            }
         }
     }
     findings.items.sort_unstable();
@@ -689,34 +1140,86 @@ pub fn check_eol_enclosure(
         return Ok(findings.items);
     }
     let index = SpatialIndex::new(inner.shapes().iter().map(Shape::bbox));
-    for shape in outer.shapes() {
-        for cap in eol_edges_with_side_runs(shape, max_width_dbu, min_run_dbu)
+    let outer_shapes = outer.shapes();
+    let eval_cap = |shape_bbox: BBox, cap: Edge, local: &mut Vec<Finding>| -> Result<()> {
+        index.visit(cap.bbox().expanded(min_enc_dbu, min_enc_dbu), |i| {
+            let cut = &inner.shapes()[i];
+            if !shape_bbox.contains(cut.bbox()) {
+                return Ok(());
+            }
+            for edge in cut.edges() {
+                if cap.side(edge.start) < 0 || dot(cap.vector(), edge.vector()) <= 0 {
+                    continue;
+                }
+                if let Some((gap, _)) = projection(cap, edge)
+                    && gap < threshold
+                {
+                    local.push(distance_finding(
+                        cap.bbox().union(edge.bbox()),
+                        vec![cap, edge],
+                        Metric::Projection,
+                        &gap,
+                        &threshold,
+                    ));
+                }
+            }
+            Ok(())
+        })
+    };
+    let eval_outer = |shape: &Shape| -> Result<Vec<Finding>> {
+        let caps: Vec<Edge> = eol_edges_with_side_runs(shape, max_width_dbu, min_run_dbu)
             .into_iter()
             .filter(|e| e.manhattan())
-        {
-            index.visit(cap.bbox().expanded(min_enc_dbu, min_enc_dbu), |i| {
-                let cut = &inner.shapes()[i];
-                if !shape.bbox().contains(cut.bbox()) {
-                    return Ok(());
-                }
-                for edge in cut.edges() {
-                    if cap.side(edge.start) < 0 || dot(cap.vector(), edge.vector()) <= 0 {
-                        continue;
+            .collect();
+        let shape_bbox = shape.bbox();
+        if caps.len() >= 128 {
+            let batches: Result<Vec<Vec<Finding>>> = caps
+                .par_chunks(128)
+                .map(|chunk| {
+                    let mut local = Vec::new();
+                    for &cap in chunk {
+                        eval_cap(shape_bbox, cap, &mut local)?;
                     }
-                    if let Some((gap, _)) = projection(cap, edge)
-                        && gap < threshold
-                    {
-                        findings.push(distance_finding(
-                            cap.bbox().union(edge.bbox()),
-                            vec![cap, edge],
-                            Metric::Projection,
-                            &gap,
-                            &threshold,
-                        ))?;
-                    }
+                    Ok(local)
+                })
+                .collect();
+            Ok(batches?.into_iter().flatten().collect())
+        } else {
+            let mut local = Vec::new();
+            for cap in caps {
+                eval_cap(shape_bbox, cap, &mut local)?;
+            }
+            Ok(local)
+        }
+    };
+    if outer_shapes.len() >= 256 {
+        let batches: Result<Vec<Vec<Finding>>> = outer_shapes
+            .par_chunks(128)
+            .map(|chunk| {
+                let mut local = Vec::new();
+                for shape in chunk {
+                    local.extend(eval_outer(shape)?);
                 }
-                Ok(())
-            })?;
+                Ok(local)
+            })
+            .collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else if outer_shapes.len() >= 64 {
+        let batches: Result<Vec<Vec<Finding>>> = outer_shapes.par_iter().map(eval_outer).collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for shape in outer_shapes {
+            for f in eval_outer(shape)? {
+                findings.push(f)?;
+            }
         }
     }
     Ok(findings.items)
@@ -730,73 +1233,361 @@ pub fn check_enclosure(
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
-    let index = SpatialIndex::new(outer.shapes().iter().map(Shape::bbox));
-    for inside in inner.shapes() {
-        let bbox = inside.bbox();
-        let mut candidates = Vec::new();
-        index.visit(bbox, |i| {
-            if outer.shapes()[i].bbox().contains(bbox) {
-                candidates.push(&outer.shapes()[i]);
-            }
-            Ok(())
-        })?;
-        let fits = |x, y| -> Result<bool> {
-            if let Some(rect) = inside.as_rect() {
-                let expanded = rect.expanded(x, y);
-                return Ok(candidates.iter().any(|outer| contains_box(outer, expanded)));
-            }
-            let expanded = Region::new(vec![inside.clone()]).size(x, y, limits)?;
-            for target in candidates.iter().filter(|target| {
-                expanded
-                    .bbox()
-                    .is_some_and(|bbs| target.bbox().contains(bbs))
-            }) {
-                if expanded
-                    .boolean(&Region::new(vec![(*target).clone()]), Boolean::Not, limits)?
-                    .is_empty()
-                {
-                    return Ok(true);
+    let outer_shapes = outer.shapes();
+    let outer_indexed: Vec<IndexedShape<'_>> =
+        outer_shapes.par_iter().map(IndexedShape::new).collect();
+    let index = SpatialIndex::new(outer_shapes.iter().map(Shape::bbox));
+    let inner_shapes = inner.shapes();
+    let per_chunk: Result<Vec<Vec<Finding>>> = inner_shapes
+        .par_chunks(1024)
+        .map(|chunk| {
+            let mut local = Vec::new();
+            let mut candidates: Vec<&IndexedShape<'_>> = Vec::new();
+            for inside in chunk {
+                let bbox = inside.bbox();
+                candidates.clear();
+                index.visit(bbox, |i| {
+                    if outer_shapes[i].bbox().contains(bbox) {
+                        candidates.push(&outer_indexed[i]);
+                    }
+                    Ok(())
+                })?;
+                if candidates.len() > 1 {
+                    candidates.sort_unstable_by_key(|c| {
+                        (c.shape.as_rect().is_none(), c.shape.bbox().area())
+                    });
                 }
-            }
-            Ok(false)
-        };
-        let base_ok = fits(min_enc_dbu, min_enc_dbu)?;
-        let opposite = opposite_dbu.unwrap_or(min_enc_dbu);
-        let opposite_ok = base_ok
-            && (opposite == min_enc_dbu
-                || fits(opposite, min_enc_dbu)?
-                || fits(min_enc_dbu, opposite)?);
-        if opposite_ok {
-            continue;
-        }
-        let base = if base_ok { min_enc_dbu } else { 0 };
-        let required = if base_ok { opposite } else { min_enc_dbu };
-        let mut lo = 0;
-        let mut hi = required;
-        let contains = fits(0, 0)?;
-        if contains {
-            while hi - lo > 1 {
-                let mid = lo + (hi - lo) / 2;
-                let accepted = if base_ok {
-                    fits(mid, base)? || fits(base, mid)?
-                } else {
-                    fits(mid, mid)?
+                let fits = |x: i64, y: i64| -> Result<bool> {
+                    if let Some(rect) = inside.as_rect() {
+                        if x == y {
+                            return Ok(candidates
+                                .iter()
+                                .any(|target| target.encloses_euclidean(rect, x)));
+                        }
+                        let expanded = rect.expanded(x, y);
+                        return Ok(candidates
+                            .iter()
+                            .any(|target| target.contains_box(expanded)));
+                    }
+                    let expanded = Region::new(vec![inside.clone()]).size(x, y, limits)?;
+                    for target in candidates.iter().filter(|target| {
+                        expanded
+                            .bbox()
+                            .is_some_and(|bbs| target.shape.bbox().contains(bbs))
+                    }) {
+                        if expanded
+                            .boolean(
+                                &Region::new(vec![target.shape.clone()]),
+                                Boolean::Not,
+                                limits,
+                            )?
+                            .is_empty()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
                 };
-                if accepted {
-                    lo = mid;
-                } else {
-                    hi = mid;
+                let base_ok = fits(min_enc_dbu, min_enc_dbu)?;
+                let opposite = opposite_dbu.unwrap_or(min_enc_dbu);
+                let opposite_ok = base_ok
+                    && (opposite == min_enc_dbu
+                        || fits(opposite, min_enc_dbu)?
+                        || fits(min_enc_dbu, opposite)?);
+                if opposite_ok {
+                    continue;
                 }
+                let base = if base_ok { min_enc_dbu } else { 0 };
+                let required = if base_ok { opposite } else { min_enc_dbu };
+                let mut lo = 0;
+                let mut hi = required;
+                let contains = fits(0, 0)?;
+                if contains {
+                    while hi - lo > 1 {
+                        let mid = lo + (hi - lo) / 2;
+                        let accepted = if base_ok {
+                            fits(mid, base)? || fits(base, mid)?
+                        } else {
+                            fits(mid, mid)?
+                        };
+                        if accepted {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+                local.push(Finding::new(
+                    bbox,
+                    Vec::new(),
+                    contains.then(|| measurement("dbu", lo)),
+                    measurement("dbu", required),
+                ));
             }
+            Ok(local)
+        })
+        .collect();
+    for batch in per_chunk? {
+        for finding in batch {
+            findings.push(finding)?;
         }
-        findings.push(Finding::new(
-            bbox,
-            Vec::new(),
-            contains.then(|| measurement("dbu", lo)),
-            measurement("dbu", required),
-        ))?;
     }
     Ok(findings.items)
+}
+
+/// Optional per-shape edge spatial index for O(log E) queries on large polygons
+/// (such as merged power rails or standard-cell grids with tens of thousands of edges).
+pub struct IndexedShape<'a> {
+    shape: &'a Shape,
+    edge_index: Option<(Vec<Edge>, SpatialIndex)>,
+}
+
+impl<'a> IndexedShape<'a> {
+    pub fn new(shape: &'a Shape) -> Self {
+        let edge_index = if shape.as_rect().is_none() && shape.vertex_count() > 16 {
+            let edges = shape.edges();
+            let index = SpatialIndex::new(edges.iter().map(|e| e.bbox()));
+            Some((edges, index))
+        } else {
+            None
+        };
+        Self { shape, edge_index }
+    }
+
+    pub fn shape(&self) -> &'a Shape {
+        self.shape
+    }
+
+    pub(crate) fn has_edge_index(&self) -> bool {
+        self.edge_index.is_some()
+    }
+
+    /// Exact boundary-only touch test for two distinct shapes from a normalized
+    /// (interior-disjoint) region: skips interior containment ray-casting since
+    /// disjoint interiors cannot contain each other.
+    pub fn boundaries_touch(&self, other: &IndexedShape<'_>) -> bool {
+        let sb = self.shape.bbox();
+        let ob = other.shape.bbox();
+        if !sb.touches(ob) {
+            return false;
+        }
+        if self.shape.as_rect().is_some() && other.shape.as_rect().is_some() {
+            return true;
+        }
+        let (small, big) = if self.shape.vertex_count() <= other.shape.vertex_count() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let mut hit = false;
+        if let Some((b_edges, b_idx)) = &big.edge_index {
+            small.visit_edges(big.shape.bbox(), |e| {
+                if !hit && b_idx.any(e.bbox(), |j| e.touches(b_edges[j])) {
+                    hit = true;
+                }
+            });
+        } else {
+            small.visit_edges(big.shape.bbox(), |e| {
+                if !hit && big.shape.any_edge(|t| e.touches(t)) {
+                    hit = true;
+                }
+            });
+        }
+        hit
+    }
+
+    /// Exact polygon touch test accelerated by edge spatial indices for large polygons.
+    pub fn touches(&self, other: &IndexedShape<'_>) -> bool {
+        let sb = self.shape.bbox();
+        let ob = other.shape.bbox();
+        if !sb.touches(ob) {
+            return false;
+        }
+        if self.shape.as_rect().is_some() && other.shape.as_rect().is_some() {
+            return true;
+        }
+        if self.edge_index.is_none() && other.edge_index.is_none() {
+            return self.shape.touches(other.shape);
+        }
+        let (small, big) = if self.shape.vertex_count() <= other.shape.vertex_count() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        let mut hit = false;
+        if let Some((b_edges, b_idx)) = &big.edge_index {
+            small.visit_edges(big.shape.bbox(), |e| {
+                if !hit && b_idx.any(e.bbox(), |j| e.touches(b_edges[j])) {
+                    hit = true;
+                }
+            });
+        } else {
+            small.visit_edges(big.shape.bbox(), |e| {
+                if !hit && big.shape.any_edge(|t| e.touches(t)) {
+                    hit = true;
+                }
+            });
+        }
+        if hit {
+            return true;
+        }
+        let a = self.shape.first_vertex();
+        let b = other.shape.first_vertex();
+        self.contains_twice(2 * i128::from(b.x), 2 * i128::from(b.y))
+            || other.contains_twice(2 * i128::from(a.x), 2 * i128::from(a.y))
+    }
+
+    pub fn visit_edges(&self, query: BBox, mut f: impl FnMut(Edge)) {
+        if let Some((edges, idx)) = &self.edge_index {
+            let _ = idx.visit(query, |i| {
+                f(edges[i]);
+                Ok(())
+            });
+        } else {
+            self.shape.visit_rings(|ring| {
+                for e in ring_edges(ring) {
+                    if e.bbox().touches(query) {
+                        f(e);
+                    }
+                }
+            });
+        }
+    }
+
+    fn contains_twice(&self, x: i128, y: i128) -> bool {
+        let bbox = self.shape.bbox();
+        let min_x2 = 2 * i128::from(bbox.min.x);
+        let max_x2 = 2 * i128::from(bbox.max.x);
+        let min_y2 = 2 * i128::from(bbox.min.y);
+        let max_y2 = 2 * i128::from(bbox.max.y);
+        if x < min_x2 || x >= max_x2 || y < min_y2 || y >= max_y2 {
+            return false;
+        }
+        if self.shape.as_rect().is_some() {
+            return true;
+        }
+        let Some((edges, idx)) = &self.edge_index else {
+            return self.shape.contains_twice(x, y);
+        };
+        // Shoot whichever horizontal ray (+x or -x) is shorter to the shape bbox boundary.
+        let y_k = y.div_euclid(2) as i64;
+        let x_k = x.div_euclid(2) as i64;
+        let shoot_left = (x - min_x2) < (max_x2 - x);
+        let ray = if shoot_left {
+            BBox::new(bbox.min.x, y_k, x_k, y_k)
+        } else {
+            BBox::new(x_k, y_k, bbox.max.x, y_k)
+        };
+        let mut winding = 0i64;
+        let _ = idx.visit(ray, |i| {
+            let e = edges[i];
+            let (ay, by) = (i128::from(e.start.y) * 2, i128::from(e.end.y) * 2);
+            if ay <= y && y < by {
+                let c = cross(e.vector(), (x - 2 * i128::from(e.start.x), y - ay));
+                if if shoot_left { c < 0 } else { c > 0 } {
+                    winding += 1;
+                }
+            } else if by <= y && y < ay {
+                let c = cross(e.vector(), (x - 2 * i128::from(e.start.x), y - ay));
+                if if shoot_left { c > 0 } else { c < 0 } {
+                    winding -= 1;
+                }
+            }
+            Ok(())
+        });
+        winding != 0
+    }
+
+    fn contains_box(&self, rect: BBox) -> bool {
+        if !self.shape.bbox().contains(rect) {
+            return false;
+        }
+        if self.shape.as_rect().is_some() {
+            return true;
+        }
+        if let Some((edges, idx)) = &self.edge_index {
+            if idx.any(rect, |i| crosses_open_box(edges[i], rect)) {
+                return false;
+            }
+            return self.contains_twice(
+                i128::from(rect.min.x) + i128::from(rect.max.x),
+                i128::from(rect.min.y) + i128::from(rect.max.y),
+            );
+        }
+        contains_box(self.shape, rect)
+    }
+
+    /// Exact Euclidean enclosure test: `rect` is enclosed by `self` with clearance `>= d`
+    /// iff `rect` lies inside `self` and no boundary edge of `self` has Euclidean distance `< d`.
+    fn encloses_euclidean(&self, rect: BBox, d: i64) -> bool {
+        if !self.shape.bbox().contains(rect.expanded(d, d)) {
+            return false;
+        }
+        if self.shape.as_rect().is_some() {
+            return true;
+        }
+        if !self.contains_box(rect) {
+            return false;
+        }
+        if d <= 0 {
+            return true;
+        }
+        let d_sq = i128::from(d) * i128::from(d);
+        let search = rect.expanded(d - 1, d - 1);
+        if let Some((edges, idx)) = &self.edge_index {
+            return !idx.any(search, |i| edge_rect_dist_sq_lt(edges[i], rect, d_sq));
+        }
+        !self
+            .shape
+            .any_edge(|e| e.bbox().touches(search) && edge_rect_dist_sq_lt(e, rect, d_sq))
+    }
+}
+
+fn edge_rect_dist_sq_lt(edge: Edge, rect: BBox, d_sq: i128) -> bool {
+    if edge.horizontal() {
+        let y = edge.start.y;
+        let x0 = edge.start.x.min(edge.end.x);
+        let x1 = edge.start.x.max(edge.end.x);
+        let dx = if x1 < rect.min.x {
+            rect.min.x - x1
+        } else if x0 > rect.max.x {
+            x0 - rect.max.x
+        } else {
+            0
+        };
+        let dy = if y < rect.min.y {
+            rect.min.y - y
+        } else if y > rect.max.y {
+            y - rect.max.y
+        } else {
+            0
+        };
+        return i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy) < d_sq;
+    }
+    if edge.vertical() {
+        let x = edge.start.x;
+        let y0 = edge.start.y.min(edge.end.y);
+        let y1 = edge.start.y.max(edge.end.y);
+        let dx = if x < rect.min.x {
+            rect.min.x - x
+        } else if x > rect.max.x {
+            x - rect.max.x
+        } else {
+            0
+        };
+        let dy = if y1 < rect.min.y {
+            rect.min.y - y1
+        } else if y0 > rect.max.y {
+            y0 - rect.max.y
+        } else {
+            0
+        };
+        return i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy) < d_sq;
+    }
+    let threshold = big(d_sq);
+    let v = rect.vertices();
+    ring_edges(&v)
+        .any(|re| edge_distance(edge, re, Metric::Euclidean).is_some_and(|dist| dist < threshold))
 }
 
 fn contains_box(shape: &Shape, rect: BBox) -> bool {
@@ -1092,21 +1883,328 @@ pub fn check_latchup(
     let Some(bbox) = active.bbox() else {
         return Ok(findings.items);
     };
+    let mut outside_frame: Option<BBox> = None;
     let domain = match side {
         WellSide::Inside => well.clone(),
         WellSide::Outside => {
             let bbox = taps.bbox().map_or(bbox, |t| bbox.union(t));
             let bounds = bbox.expanded(max_dist_dbu, max_dist_dbu);
+            outside_frame = Some(bounds);
             Region::new(vec![Shape::rectangle(bounds)?]).boolean(well, Boolean::Not, limits)?
         }
     };
-    for shape in domain.shapes() {
-        let portion = Region::new(vec![shape.clone()]);
-        let devices = active.boolean(&portion, Boolean::And, limits)?;
+    let domain_shapes = domain.shapes();
+    // Exact fast path for the common single-component substrate outside wells:
+    // `(active AND (frame \ well)) == (active \ well)` and any rectangular device `d`
+    // whose bounding box with a rectangular tap `t` within Chebyshev distance `max_dist_dbu`
+    // has zero interior overlap with `well` has a straight in-domain path from `t` to every
+    // point of `d` and is mathematically guaranteed covered. Any residual device falls back
+    // to exact `well_coverage` + `Boolean::Not`.
+    if side == WellSide::Outside
+        && domain_shapes.len() == 1
+        && let Some(frame) = outside_frame
+    {
+        let devices = active.boolean(well, Boolean::Not, limits)?;
         if devices.is_empty() {
-            continue;
+            return Ok(findings.items);
         }
-        let ties = taps.boolean(&portion, Boolean::And, limits)?;
+        let ties = taps.boolean(well, Boolean::Not, limits)?;
+        let well_shapes = well.shapes();
+        let well_index = SpatialIndex::new(well_shapes.iter().map(Shape::bbox));
+        let mut tap_rects: Vec<BBox> = Vec::with_capacity(ties.shapes().len());
+        for t in ties.shapes() {
+            if let Some(r) = t.as_rect() {
+                tap_rects.push(r);
+            } else if t.manhattan() {
+                tap_rects.extend(Region::new(vec![t.clone()]).manhattan_rectangles(limits)?);
+            }
+        }
+        let tap_index = SpatialIndex::new(
+            tap_rects
+                .iter()
+                .map(|b| b.expanded(max_dist_dbu, max_dist_dbu)),
+        );
+        let open_overlaps = |a: BBox, b: BBox| {
+            a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+        };
+        let is_covered = |shape: &Shape| -> bool {
+            let dr = shape.bbox();
+            tap_index.any(dr, |ti| {
+                let tr = tap_rects[ti];
+                if !tr.expanded(max_dist_dbu, max_dist_dbu).contains(dr) {
+                    return false;
+                }
+                // Nearest sub-rectangle of `tr` facing `dr`: still `⊆ tr`, exact same
+                // Chebyshev distance to every point of `dr`, and tightly localized so
+                // full-row tap bars do not span distant wells.
+                let sub_tap = BBox::new(
+                    dr.min.x.clamp(tr.min.x, tr.max.x),
+                    dr.min.y.clamp(tr.min.y, tr.max.y),
+                    dr.max.x.clamp(tr.min.x, tr.max.x),
+                    dr.max.y.clamp(tr.min.y, tr.max.y),
+                );
+                let hull = dr.union(sub_tap);
+                frame.contains(hull)
+                    && !well_index.any(hull, |wi| open_overlaps(well_shapes[wi].bbox(), hull))
+            })
+        };
+        let dev_shapes = devices.shapes();
+        let uncovered: Vec<Shape> = if dev_shapes.len() >= 256 {
+            dev_shapes
+                .par_chunks(256)
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .filter(|s| !is_covered(s))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .flatten()
+                .collect()
+        } else {
+            dev_shapes
+                .iter()
+                .filter(|s| !is_covered(s))
+                .cloned()
+                .collect()
+        };
+        if uncovered.is_empty() {
+            return Ok(findings.items);
+        }
+        // Second exact fast pass: decompose `domain` into horizontal rectangles `cells`.
+        // Inside any cell `C ⊆ domain` whose height is spanned by tap rectangles within
+        // `max_dist_dbu`, merge those taps' covered X-intervals `[tx0 - max, tx1 + max]`.
+        // Any uncovered device whose bbox lies inside `C` and within a merged X-interval
+        // has a straight in-cell path of Chebyshev length `<= max_dist_dbu` to a tap in `C`.
+        let portion = Region::new(vec![domain_shapes[0].clone()]);
+        let mut residual = uncovered;
+        let domain_cells = if domain_shapes[0].manhattan() {
+            Some(portion.manhattan_rectangles(limits)?)
+        } else {
+            None
+        };
+        if let Some(cells) = &domain_cells
+            && !tap_rects.is_empty()
+            && ties.shapes().iter().all(Shape::manhattan)
+        {
+            let cell_index = SpatialIndex::new(cells.iter().copied());
+            let mut cell_x_cov: Vec<Vec<(i64, i64)>> = vec![Vec::new(); cells.len()];
+            for &tr in &tap_rects {
+                let _ = cell_index.visit(tr, |ci| {
+                    let c = cells[ci];
+                    if let Some(ov) = c.intersection(tr)
+                        && ov.min.y.saturating_sub(max_dist_dbu) <= c.min.y
+                        && ov.max.y.saturating_add(max_dist_dbu) >= c.max.y
+                    {
+                        cell_x_cov[ci].push((
+                            ov.min.x.saturating_sub(max_dist_dbu),
+                            ov.max.x.saturating_add(max_dist_dbu),
+                        ));
+                    }
+                    Ok(())
+                });
+            }
+            for intervals in &mut cell_x_cov {
+                if intervals.len() > 1 {
+                    intervals.sort_unstable();
+                    let mut merged: Vec<(i64, i64)> = Vec::with_capacity(intervals.len());
+                    for &(lo, hi) in intervals.iter() {
+                        if let Some(last) = merged.last_mut()
+                            && lo <= last.1
+                        {
+                            last.1 = last.1.max(hi);
+                        } else {
+                            merged.push((lo, hi));
+                        }
+                    }
+                    *intervals = merged;
+                }
+            }
+            residual.retain(|shape| {
+                let dr = shape.bbox();
+                let mut any_cell = false;
+                let mut all_covered = true;
+                let _ = cell_index.visit(dr, |ci| {
+                    if all_covered && open_overlaps(cells[ci], dr) {
+                        any_cell = true;
+                        let x0 = dr.min.x.max(cells[ci].min.x);
+                        let x1 = dr.max.x.min(cells[ci].max.x);
+                        if !cell_x_cov[ci].iter().any(|&(lo, hi)| lo <= x0 && x1 <= hi) {
+                            all_covered = false;
+                        }
+                    }
+                    Ok(())
+                });
+                !(any_cell && all_covered)
+            });
+            if residual.is_empty() {
+                return Ok(findings.items);
+            }
+            // Exact localized rectilinear coverage per residual device: by the Chebyshev
+            // triangle inequality, any in-domain path of length `<= max_dist_dbu` reaching
+            // `r` stays strictly inside `win = r.bbox().expanded(max_dist_dbu, max_dist_dbu)`.
+            let tap_raw_index = SpatialIndex::new(tap_rects.iter().copied());
+            let batches: Result<Vec<Vec<Finding>>> = residual
+                .par_iter()
+                .map(|dev| -> Result<Vec<Finding>> {
+                    let win = dev.bbox().expanded(max_dist_dbu, max_dist_dbu);
+                    let mut local_taps: Vec<Shape> = Vec::new();
+                    tap_raw_index.visit(win, |ti| {
+                        if let Some(clipped) = tap_rects[ti].intersection(win)
+                            && clipped.area() > 0
+                        {
+                            local_taps.push(Shape::rectangle(clipped)?);
+                        }
+                        Ok(())
+                    })?;
+                    if local_taps.is_empty() {
+                        return Ok(vec![Finding::new(
+                            dev.bbox(),
+                            Vec::new(),
+                            None,
+                            measurement("dbu", max_dist_dbu),
+                        )]);
+                    }
+                    let mut local_cells: Vec<BBox> = Vec::new();
+                    cell_index.visit(win, |ci| {
+                        if let Some(clipped) = cells[ci].intersection(win)
+                            && clipped.area() > 0
+                        {
+                            local_cells.push(clipped);
+                        }
+                        Ok(())
+                    })?;
+                    let local_ties = Region::new(local_taps).normalized(limits)?;
+                    let coverage =
+                        rectilinear_coverage(&local_cells, &local_ties, max_dist_dbu, limits)?;
+                    let mut out = Vec::new();
+                    for gap in Region::new(vec![dev.clone()])
+                        .boolean(&coverage, Boolean::Not, limits)?
+                        .shapes()
+                    {
+                        out.push(Finding::new(
+                            gap.bbox(),
+                            Vec::new(),
+                            None,
+                            measurement("dbu", max_dist_dbu),
+                        ));
+                    }
+                    Ok(out)
+                })
+                .collect();
+            for batch in batches? {
+                for f in batch {
+                    findings.push(f)?;
+                }
+            }
+            return Ok(findings.items);
+        }
+        if residual.is_empty() {
+            return Ok(findings.items);
+        }
+        let coverage = if ties.is_empty() {
+            Region::default()
+        } else if domain_shapes[0].as_rect().is_some() {
+            ties.size(max_dist_dbu, max_dist_dbu, limits)?
+        } else {
+            well_coverage(&portion, &ties, max_dist_dbu, limits)?
+        };
+        for gap in Region::new(residual)
+            .boolean(&coverage, Boolean::Not, limits)?
+            .shapes()
+        {
+            findings.push(Finding::new(
+                gap.bbox(),
+                Vec::new(),
+                None,
+                measurement("dbu", max_dist_dbu),
+            ))?;
+        }
+        return Ok(findings.items);
+    }
+    let active_shapes = active.shapes();
+    let taps_shapes = taps.shapes();
+    let active_index = SpatialIndex::new(active_shapes.iter().map(Shape::bbox));
+    let taps_index = SpatialIndex::new(taps_shapes.iter().map(Shape::bbox));
+    let eval_domain = |shape: &Shape| -> Result<Vec<Finding>> {
+        let sbox = shape.bbox();
+        let mut local_active = Vec::new();
+        active_index.visit(sbox, |i| {
+            local_active.push(active_shapes[i].clone());
+            Ok(())
+        })?;
+        if local_active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let portion = Region::new(vec![shape.clone()]);
+        let devices =
+            if shape.as_rect().is_some() && local_active.iter().all(|a| sbox.contains(a.bbox())) {
+                Region::new(local_active)
+            } else {
+                Region::new(local_active).boolean(&portion, Boolean::And, limits)?
+            };
+        if devices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut local_taps = Vec::new();
+        taps_index.visit(sbox, |i| {
+            local_taps.push(taps_shapes[i].clone());
+            Ok(())
+        })?;
+        let ties = if local_taps.is_empty() {
+            Region::default()
+        } else if shape.as_rect().is_some() && local_taps.iter().all(|t| sbox.contains(t.bbox())) {
+            Region::new(local_taps)
+        } else {
+            Region::new(local_taps).boolean(&portion, Boolean::And, limits)?
+        };
+        if shape.as_rect().is_some() && !ties.is_empty() {
+            let mut tap_rects: Vec<BBox> = Vec::with_capacity(ties.shapes().len());
+            for t in ties.shapes() {
+                if let Some(r) = t.as_rect() {
+                    tap_rects.push(r);
+                } else if t.manhattan() {
+                    tap_rects.extend(Region::new(vec![t.clone()]).manhattan_rectangles(limits)?);
+                }
+            }
+            if !tap_rects.is_empty() {
+                let tap_index = SpatialIndex::new(
+                    tap_rects
+                        .iter()
+                        .map(|b| b.expanded(max_dist_dbu, max_dist_dbu)),
+                );
+                let uncovered: Vec<Shape> = devices
+                    .shapes()
+                    .iter()
+                    .filter(|d| {
+                        let dr = d.bbox();
+                        !tap_index.any(dr, |ti| {
+                            tap_rects[ti]
+                                .expanded(max_dist_dbu, max_dist_dbu)
+                                .contains(dr)
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                if uncovered.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let coverage = ties.size(max_dist_dbu, max_dist_dbu, limits)?;
+                let mut local = Vec::new();
+                for gap in Region::new(uncovered)
+                    .boolean(&coverage, Boolean::Not, limits)?
+                    .shapes()
+                {
+                    local.push(Finding::new(
+                        gap.bbox(),
+                        Vec::new(),
+                        None,
+                        measurement("dbu", max_dist_dbu),
+                    ));
+                }
+                return Ok(local);
+            }
+        }
         let coverage = if ties.is_empty() {
             Region::default()
         } else if shape.as_rect().is_some() {
@@ -1114,13 +2212,30 @@ pub fn check_latchup(
         } else {
             well_coverage(&portion, &ties, max_dist_dbu, limits)?
         };
+        let mut local = Vec::new();
         for gap in devices.boolean(&coverage, Boolean::Not, limits)?.shapes() {
-            findings.push(Finding::new(
+            local.push(Finding::new(
                 gap.bbox(),
                 Vec::new(),
                 None,
                 measurement("dbu", max_dist_dbu),
-            ))?;
+            ));
+        }
+        Ok(local)
+    };
+    if domain_shapes.len() >= 4 {
+        let batches: Result<Vec<Vec<Finding>>> =
+            domain_shapes.par_iter().map(eval_domain).collect();
+        for batch in batches? {
+            for f in batch {
+                findings.push(f)?;
+            }
+        }
+    } else {
+        for shape in domain_shapes {
+            for f in eval_domain(shape)? {
+                findings.push(f)?;
+            }
         }
     }
     Ok(findings.items)

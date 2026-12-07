@@ -8,8 +8,12 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use rayon::prelude::*;
 use rustdrc_geom::{Error, ResourceLimits, Result};
-use rustdrc_hier::{Layout, local_checks_with_device};
+use rustdrc_hier::{
+    Layers, Layout, RuleFinding, evaluate_with_precomputed_layers, local_checks_with_device,
+    suite_needed_layers,
+};
 use rustdrc_rules::{Deck, Pdk, Suite, importer};
 use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
 
@@ -96,7 +100,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Check GDSII or OASIS layout artwork.
-    Check(CheckArgs),
+    Check(Box<CheckArgs>),
     /// Translate supported literal rules into a declarative deck.
     ImportDeck(ImportArgs),
 }
@@ -157,6 +161,16 @@ struct CheckArgs {
     out_rdb: Option<PathBuf>,
     #[arg(long)]
     out_overlay: Option<PathBuf>,
+    /// Write individual per-suite JSON reports (`main=path`, `antenna=path`, `latchup=path`, `density=path`)
+    /// from one shared GDS parse, flatten, and layer-normalization pass.
+    #[arg(long = "suite-out", value_name = "SUITE=PATH")]
+    suite_out: Vec<String>,
+    /// Write individual per-suite KLayout .lyrdb files (`main=path`, `antenna=path`, ...).
+    #[arg(long = "suite-rdb", value_name = "SUITE=PATH")]
+    suite_rdb: Vec<String>,
+    /// Write individual per-suite RustLayout overlay JSON files (`main=path`, `antenna=path`, ...).
+    #[arg(long = "suite-overlay", value_name = "SUITE=PATH")]
+    suite_overlay: Vec<String>,
     #[command(flatten)]
     limits: LimitArgs,
 }
@@ -242,7 +256,7 @@ fn main() -> ExitCode {
         verbose: cli.verbose && !cli.quiet,
     };
     let code = match cli.command {
-        Command::Check(args) => run_check(args, &opts),
+        Command::Check(args) => run_check(*args, &opts),
         Command::ImportDeck(args) => match import_deck(args, &opts) {
             Ok(code) => code,
             Err(error) => {
@@ -305,6 +319,36 @@ fn run_check(args: CheckArgs, opts: &GlobalOpts) -> u8 {
     code
 }
 
+fn parse_suite_binding(raw: &str) -> Result<(Suite, PathBuf)> {
+    let Some((name, path)) = raw.split_once('=') else {
+        return Err(Error::new(
+            "cli.suite_out",
+            format!("invalid suite binding '{raw}' (expected <suite>=<path>)"),
+        ));
+    };
+    if path.is_empty() {
+        return Err(Error::new(
+            "cli.suite_out",
+            format!("empty output path in suite binding '{raw}'"),
+        ));
+    }
+    let suite = match name.trim().to_ascii_lowercase().as_str() {
+        "main" => Suite::Main,
+        "antenna" => Suite::Antenna,
+        "density" => Suite::Density,
+        "latchup" => Suite::Latchup,
+        _ => {
+            return Err(Error::new(
+                "cli.suite_out",
+                format!(
+                    "unsupported suite '{name}' in binding (expected main, antenna, density, or latchup)"
+                ),
+            ));
+        }
+    };
+    Ok((suite, PathBuf::from(path)))
+}
+
 fn check(
     args: &CheckArgs,
     pdk: Pdk,
@@ -332,6 +376,20 @@ fn check(
             ),
         ));
     }
+    let mut suite_outs = Vec::new();
+    for raw in &args.suite_out {
+        suite_outs.push(parse_suite_binding(raw)?);
+    }
+    let mut suite_rdbs = std::collections::BTreeMap::new();
+    for raw in &args.suite_rdb {
+        let (s, p) = parse_suite_binding(raw)?;
+        suite_rdbs.insert(format!("{s:?}"), p);
+    }
+    let mut suite_overlays = std::collections::BTreeMap::new();
+    for raw in &args.suite_overlay {
+        let (s, p) = parse_suite_binding(raw)?;
+        suite_overlays.insert(format!("{s:?}"), p);
+    }
     let enabled = deck.rules.iter().filter(|r| suite.selects(r.suite)).count();
     if enabled == 0 {
         return Err(Error::new(
@@ -343,31 +401,138 @@ fn check(
         .num_threads(opts.threads)
         .build()
         .map_err(|e| Error::new("engine.thread_pool", e.to_string()))?;
-    let (layout, findings, density_decision) = pool.install(|| -> Result<_> {
-        let layout = Layout::open(&args.gds, &deck, suite, args.top.as_deref(), limits)?;
-        let (mut findings, density_decision) = local_checks_with_device(
-            &layout,
-            &deck,
-            suite,
-            args.flat,
-            args.tile_dbu,
-            limits,
-            opts.device,
-        )?;
-        if suite.selects(Suite::Antenna) && deck.rules.iter().any(|r| r.suite == Suite::Antenna) {
-            let masks = layout.flatten(limits)?;
-            let antenna = rustdrc_antenna::check_antenna(&deck, &masks, layout.units, limits)?;
-            limits.violations(findings.len().saturating_add(antenna.len()))?;
-            limits.memory_for(findings.len().saturating_add(antenna.len()), 512)?;
-            findings.extend(antenna);
-        }
-        Ok((layout, findings, density_decision))
-    })?;
+    let shared_multi = !suite_outs.is_empty() || suite == Suite::All;
+    let (layout, findings, density_decision, per_suite_findings) =
+        pool.install(|| -> Result<_> {
+            let layout = Layout::open(&args.gds, &deck, suite, args.top.as_deref(), limits)?;
+            if shared_multi {
+                // Single flatten + single parallel layer precomputation + concurrent suite evaluation.
+                let masks = layout.flatten(limits)?;
+                let mut layers = Layers::new(&deck, &masks, layout.units, limits);
+                let requested: Vec<Suite> = if !suite_outs.is_empty() {
+                    let mut list = Vec::new();
+                    for &(s, _) in &suite_outs {
+                        if !list.contains(&s) {
+                            list.push(s);
+                        }
+                    }
+                    list
+                } else {
+                    vec![Suite::Main, Suite::Density, Suite::Latchup, Suite::Antenna]
+                };
+                let mut needed: Vec<&str> = Vec::new();
+                for &sub in &requested {
+                    if sub == Suite::Antenna {
+                        needed.extend(rustdrc_antenna::antenna_needed_layers(&deck));
+                    } else {
+                        needed.extend(suite_needed_layers(&deck, sub));
+                    }
+                }
+                needed.sort_unstable();
+                needed.dedup();
+                if !needed.is_empty() {
+                    layers.precompute_parallel(&needed)?;
+                }
+                let layers_ref: &Layers<'_> = &layers;
+                let evaluated: Vec<(Suite, Vec<RuleFinding>, usize, Option<DeviceDecision>)> =
+                    requested
+                        .par_iter()
+                        .map(|&sub| -> Result<_> {
+                            let sub_enabled = deck.rules.iter().filter(|r| r.suite == sub).count();
+                            if sub_enabled == 0 {
+                                return Ok((sub, Vec::new(), 0, None));
+                            }
+                            if sub == Suite::Antenna {
+                                let f = rustdrc_antenna::check_antenna_with_precomputed_layers(
+                                    &deck,
+                                    layers_ref,
+                                    layout.units,
+                                    limits,
+                                )?;
+                                Ok((sub, f, sub_enabled, None))
+                            } else {
+                                let bbox = (sub == Suite::Density)
+                                    .then_some(layout.chip_bbox)
+                                    .flatten();
+                                let (f, dec) = evaluate_with_precomputed_layers(
+                                    &deck,
+                                    layers_ref,
+                                    layout.units,
+                                    sub,
+                                    bbox,
+                                    limits,
+                                    opts.device,
+                                )?;
+                                Ok((sub, f, sub_enabled, dec))
+                            }
+                        })
+                        .collect::<Result<_>>()?;
+                let mut all_findings: Vec<RuleFinding> = Vec::new();
+                let mut density_decision: Option<DeviceDecision> = None;
+                let mut per_suite: Vec<(Suite, Vec<RuleFinding>, usize)> = Vec::new();
+                for (sub, sub_findings, sub_enabled, dec) in evaluated {
+                    if let Some(d) = dec
+                        && (density_decision.is_none() || d.uses_gpu())
+                    {
+                        density_decision = Some(d);
+                    }
+                    limits.violations(all_findings.len().saturating_add(sub_findings.len()))?;
+                    limits
+                        .memory_for(all_findings.len().saturating_add(sub_findings.len()), 512)?;
+                    all_findings.extend(sub_findings.iter().cloned());
+                    per_suite.push((sub, sub_findings, sub_enabled));
+                }
+                return Ok((layout, all_findings, density_decision, per_suite));
+            }
+            let (mut findings, density_decision) = local_checks_with_device(
+                &layout,
+                &deck,
+                suite,
+                args.flat,
+                args.tile_dbu,
+                limits,
+                opts.device,
+            )?;
+            if suite.selects(Suite::Antenna) && deck.rules.iter().any(|r| r.suite == Suite::Antenna)
+            {
+                let masks = layout.flatten(limits)?;
+                let antenna = rustdrc_antenna::check_antenna(&deck, &masks, layout.units, limits)?;
+                limits.violations(findings.len().saturating_add(antenna.len()))?;
+                limits.memory_for(findings.len().saturating_add(antenna.len()), 512)?;
+                findings.extend(antenna);
+            }
+            Ok((layout, findings, density_decision, Vec::new()))
+        })?;
     let decision = match density_decision {
         Some(decision) => decision,
         None => select_device(opts.device, &WorkloadProfile::serial_or_io(opts.threads))
             .map_err(|err| Error::new("compute.device", err.to_string()))?,
     };
+    for (sub_suite, out_path) in &suite_outs {
+        if let Some((_, sub_findings, sub_enabled)) =
+            per_suite_findings.iter().find(|(s, _, _)| s == sub_suite)
+        {
+            let mut sub_report = Report::verified(
+                pdk,
+                *sub_suite,
+                &deck,
+                &layout,
+                sub_findings.clone(),
+                *sub_enabled,
+            );
+            sub_report.device = Some(decision.selected.name());
+            report::write_atomic(out_path, |writer| {
+                serde_json::to_writer(&mut *writer, &sub_report).map_err(std::io::Error::other)?;
+                writer.write_all(b"\n")
+            })?;
+            let key = format!("{sub_suite:?}");
+            Artifacts {
+                overlay: suite_overlays.get(&key).map(PathBuf::as_path),
+                rdb: suite_rdbs.get(&key).map(PathBuf::as_path),
+            }
+            .write(&sub_report, &layout, &deck, limits)?;
+        }
+    }
     let report = Report::verified(pdk, suite, &deck, &layout, findings, enabled);
     Artifacts {
         overlay: args.out_overlay.as_deref(),
