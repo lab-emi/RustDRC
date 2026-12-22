@@ -2,6 +2,7 @@
 
 //! Hierarchy traversal, exact derived layers and spatially tiled rule evaluation.
 
+mod artwork;
 mod density;
 mod engine;
 mod layers;

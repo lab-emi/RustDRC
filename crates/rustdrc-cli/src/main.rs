@@ -134,6 +134,12 @@ impl From<RuleSuite> for Suite {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum DeckProfile {
+    Standard,
+    Maximal,
+}
+
 #[derive(Args)]
 struct CheckArgs {
     /// Input GDSII or OASIS layout file.
@@ -144,6 +150,9 @@ struct CheckArgs {
     pdk: Pdk,
     #[arg(long)]
     deck: Option<PathBuf>,
+    /// Built-in deck profile. Maximal is specific to IHP SG13G2.
+    #[arg(long, value_enum, default_value = "standard", conflicts_with = "deck")]
+    deck_profile: DeckProfile,
     #[arg(long)]
     top: Option<String>,
     #[arg(long, value_enum, default_value = "main")]
@@ -374,7 +383,10 @@ fn check(
     let deck = if let Some(path) = &args.deck {
         Deck::from_json(&bounded_read(path, limits)?)?
     } else {
-        pdk.builtin()?
+        match args.deck_profile {
+            DeckProfile::Standard => pdk.builtin()?,
+            DeckProfile::Maximal => pdk.maximal()?,
+        }
     };
     if deck.pdk.is_some_and(|deck_pdk| deck_pdk != pdk) {
         return Err(Error::new(

@@ -70,7 +70,7 @@ impl Shape {
 /// Input pieces have pairwise disjoint interiors. Only axis-aligned edges
 /// can coincide across the partition. Preserve all breakpoints until trace
 /// has resolved the outgoing edge at every point contact.
-fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
+pub(crate) fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
     limits.memory_for(edges.len(), 256)?;
     let mut events = Vec::new();
     let mut keep = Vec::new();

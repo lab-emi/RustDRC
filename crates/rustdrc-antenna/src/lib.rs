@@ -5,6 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+mod contacts;
 mod frontier;
 use frontier::{Gates, Labels, Live};
 
@@ -92,7 +93,16 @@ pub fn check_layout_with_seeds(
 pub fn antenna_needed_layers(deck: &Deck) -> Vec<&str> {
     deck.process
         .as_ref()
-        .map(|p| p.steps.iter().map(|s| s.layer.as_str()).collect())
+        .map(|p| {
+            p.steps
+                .iter()
+                .map(|s| s.layer.as_str())
+                .chain(deck.rules.iter().filter_map(|r| match &r.check {
+                    Check::Forbidden { layer } if r.suite == Suite::Antenna => Some(layer.as_str()),
+                    _ => None,
+                }))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -238,7 +248,7 @@ fn stream(
         let n = count.saturating_add(region.len());
         scratch.memory_for(n, 16)?;
         let labels = Labels::new(n)?;
-        let current = Live {
+        let mut current = Live {
             nodes: (count as u32..n as u32).into_par_iter().collect(),
             region,
         };
@@ -261,6 +271,9 @@ fn stream(
                 live.remove(pred.as_str());
             }
         }
+        // Later steps use compact labels. Keep the geometry, but let
+        // new spatial queries choose their own accelerator.
+        current.region.release_indices();
         drop(index_timer);
         let eval_start = profile.start();
 
@@ -668,6 +681,29 @@ fn stream(
         }
         count = labels.compact(&mut live, &mut gates, &mut charges);
         profile.antenna_step(name, shapes, load_start, connect_start, eval_start);
+    }
+    // Marker-only diode restrictions are evaluated after the last etch.
+    // They neither add process nodes nor change any accumulated gate charge.
+    drop(live);
+    drop(gates);
+    drop(charges);
+    drop(cum_ratios);
+    for (rule, r) in deck.rules.iter().enumerate() {
+        if let Check::Forbidden { layer } = &r.check
+            && r.suite == Suite::Antenna
+        {
+            let start = profile.start();
+            let scratch = limits.after_reserving(findings.len() * 512)?;
+            let region = load(layer, scratch)?;
+            limits.violations(findings.len() + region.len())?;
+            let hits =
+                rustdrc_geom::check_forbidden(&region, scratch.after_reserving(region.bytes())?)?;
+            findings.extend(
+                hits.into_iter()
+                    .map(|finding| RuleFinding { rule, finding }),
+            );
+            profile.rule(r, start);
+        }
     }
     findings.sort_unstable();
     findings.dedup();

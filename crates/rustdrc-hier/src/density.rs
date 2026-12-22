@@ -30,6 +30,19 @@ fn union_sources(deck: &Deck, name: &str) -> Option<BTreeSet<LayerKey>> {
     Some(keys)
 }
 
+// A slit can extend outside the metal. Integrate |A \ B| as
+// |A union B| - |B| to avoid subtracting the uncovered portion twice.
+fn sources(deck: &Deck, name: &str) -> Option<(BTreeSet<LayerKey>, BTreeSet<LayerKey>)> {
+    if let Layer::Not { a, b } = &deck.layers[name] {
+        let mut keys = union_sources(deck, a)?;
+        let remove = union_sources(deck, b)?;
+        keys.extend(&remove);
+        Some((keys, remove))
+    } else {
+        Some((union_sources(deck, name)?, BTreeSet::new()))
+    }
+}
+
 struct Masks<'a> {
     layout: &'a Layout,
     keys: BTreeSet<LayerKey>,
@@ -102,7 +115,7 @@ pub(crate) fn evaluate(
         let Check::Density { layer, .. } = &r.check else {
             return Ok(None);
         };
-        if union_sources(deck, layer).is_none() {
+        if sources(deck, layer).is_none() {
             return Ok(None);
         }
         groups.entry(layer).or_default().push(i);
@@ -156,9 +169,10 @@ pub(crate) fn evaluate(
             Err(e) if matches!(e.code, "limit.tiles" | "limit.memory") => return Ok(None),
             other => other?,
         };
+        let (keys, remove) = sources(deck, name).expect("validated union");
         let mut masks = Masks {
             layout,
-            keys: union_sources(deck, name).expect("validated union"),
+            keys,
             present: BTreeMap::new(),
         };
         let count = {
@@ -169,13 +183,30 @@ pub(crate) fn evaluate(
                 other => other?,
             }
         };
-        let areas = {
+        let mut areas = {
             let _derive = profile.stage("layer_derive_ms");
             let start = profile.start();
             let areas = sweep.finish()?;
             profile.layer(name, start, count);
             areas
         };
+        if !remove.is_empty() {
+            let mut excluded = Masks {
+                layout,
+                keys: remove,
+                present: BTreeMap::new(),
+            };
+            if excluded.mark(layout.top) {
+                let mut holes = UnionArea::new(&windows, limits)?;
+                match excluded.emit(layout.top, Transform::IDENTITY, &mut holes) {
+                    Err(e) if e.code == "geometry.density_angle" => return Ok(None),
+                    other => other?,
+                };
+                for (area, sub) in areas.iter_mut().zip(holes.finish()?) {
+                    *area -= sub;
+                }
+            }
+        }
         for (i, range) in indices.into_iter().zip(ranges) {
             let start = profile.start();
             let rule = &deck.rules[i];

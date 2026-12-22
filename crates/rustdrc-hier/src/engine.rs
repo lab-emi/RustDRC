@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use num_rational::BigRational;
 use rayon::prelude::*;
 use rustdrc_geom::{
-    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, PolygonIndex,
-    ResourceLimits, Result, SameNetMode, check_density_with_device, check_enclosure,
-    check_eol_enclosure, check_eol_spacing_with_run, check_latchup, check_min_area,
-    check_min_hole_area, check_min_spacing, check_min_width, check_notch, check_off_grid,
-    check_spacing_with_labels, check_two_layer_spacing_filtered, check_wide_metal_spacing,
+    BBox, DensityWindow, DeviceChoice, DeviceDecision, Dimension, DisjointSet, Error, Finding,
+    PolygonIndex, ResourceLimits, Result, SameNetMode, check_angles, check_density_with_device,
+    check_dimension, check_enclosure, check_eol_enclosure, check_eol_spacing_with_run,
+    check_forbidden, check_grid, check_latchup, check_max_area, check_min_area,
+    check_min_hole_area, check_min_spacing, check_min_width_from, check_notch, check_notch_from,
+    check_replay_spacing, check_spacing_with_labels, check_two_layer_spacing_filtered,
+    check_wide_metal_spacing,
 };
 use rustdrc_rules::{Check, Deck, Suite};
 
@@ -141,6 +143,11 @@ pub fn suite_needed_layers<'a>(deck: &'a Deck, suite: Suite) -> Vec<&'a str> {
             | Check::MinSpacing { layer, .. }
             | Check::WideMetalSpacing { layer, .. }
             | Check::EolSpacing { layer, .. }
+            | Check::MaxWidth { layer, .. }
+            | Check::ExactSize { layer, .. }
+            | Check::MaxArea { layer, .. }
+            | Check::MaxEdge { layer, .. }
+            | Check::RoundPad { layer, .. }
             | Check::MinArea { layer, .. }
             | Check::MinHoleArea { layer, .. }
             | Check::Notch { layer, .. }
@@ -162,7 +169,9 @@ pub fn suite_needed_layers<'a>(deck: &'a Deck, suite: Suite) -> Vec<&'a str> {
                 needed.push(a.as_str());
                 needed.push(b.as_str());
             }
-            Check::OffGrid { layer } => {
+            Check::OffGrid { layer, .. }
+            | Check::Angle { layer, .. }
+            | Check::Forbidden { layer } => {
                 if !matches!(
                     deck.layers.get(layer),
                     Some(rustdrc_rules::Layer::Gds { .. })
@@ -253,9 +262,9 @@ pub(crate) fn selected_checks(
         let mut wanted = BTreeMap::<&str, (bool, bool)>::new();
         for &(_, rule) in &selected {
             match &rule.check {
-                Check::MinWidth { layer, .. } | Check::Notch { layer, .. } => {
-                    wanted.entry(layer).or_default().1 = true
-                }
+                Check::MinWidth { layer, .. }
+                | Check::WideMetalSpacing { layer, .. }
+                | Check::Notch { layer, .. } => wanted.entry(layer).or_default().1 = true,
                 Check::MinSpacing { layer, .. }
                 | Check::SameNetSpacing { layer, .. }
                 | Check::Enclosure { outer: layer, .. } => {
@@ -271,19 +280,23 @@ pub(crate) fn selected_checks(
         }
         let scratch = limits.after_reserving(layers_ref.retained_bytes())?;
         let mut extra = 0usize;
+        let mut prepare = Vec::new();
         for (name, (spatial, edges)) in wanted {
             let r = layers_ref.cached(name)?;
             extra = extra.saturating_add(r.index_reserve(spatial, edges));
             scratch.memory(extra)?;
             if r.len() >= 32768 {
-                if spatial {
-                    r.prepare_index();
-                }
-                if edges {
-                    PolygonIndex::prepare(&r);
-                }
+                prepare.push((r, spatial, edges));
             }
         }
+        prepare.into_par_iter().for_each(|(r, spatial, edges)| {
+            if spatial {
+                r.prepare_index();
+            }
+            if edges {
+                PolygonIndex::prepare(&r);
+            }
+        });
         scratch.after_reserving(extra)?
     } else {
         limits
@@ -301,9 +314,12 @@ pub(crate) fn selected_checks(
         };
         let mut local_decision = None;
         let found = match &rule.check {
-            Check::MinWidth { layer, min_nm } => {
-                check_min_width(layers_ref.cached(layer)?.as_ref(), dbu(*min_nm)?, limits)?
-            }
+            Check::MinWidth { layer, min_nm } => check_min_width_from(
+                layers_ref.cached(layer)?.as_ref(),
+                dbu(*min_nm)?,
+                layers_ref.ends(layer).last().copied().unwrap_or_default(),
+                limits,
+            )?,
             Check::MinSpacing {
                 layer,
                 min_nm,
@@ -312,10 +328,19 @@ pub(crate) fn selected_checks(
             } => {
                 let region = layers_ref.cached(layer)?;
                 let distance = dbu(*min_nm)?;
-                let mut output =
-                    check_min_spacing(&region, distance, *metric, SameNetMode::Any, limits)?;
+                let ends = layers_ref.ends(layer);
+                let mut output = if ends.is_empty() {
+                    check_min_spacing(&region, distance, *metric, SameNetMode::Any, limits)?
+                } else {
+                    check_replay_spacing(&region, distance, *metric, ends, limits)?
+                };
                 if *include_notch {
-                    output.extend(check_notch(&region, distance, limits)?);
+                    output.extend(check_notch_from(
+                        &region,
+                        distance,
+                        ends.last().copied().unwrap_or_default(),
+                        limits,
+                    )?);
                 }
                 output
             }
@@ -409,14 +434,64 @@ pub(crate) fn selected_checks(
                 check_min_area(layers_ref.cached(layer)?.as_ref(), &area(*min_nm2), limits)?
             }
             Check::MinHoleArea { layer, min_nm2 } => {
-                check_min_hole_area(layers_ref.cached(layer)?.as_ref(), &area(*min_nm2), limits)?
+                let region = layers_ref.cached(layer)?;
+                if let Some(window) = layers_ref.measure_window {
+                    rustdrc_geom::check_hole_window(&region, window, &area(*min_nm2), limits)?
+                } else {
+                    check_min_hole_area(&region, &area(*min_nm2), limits)?
+                }
             }
             Check::Notch { layer, min_nm } => {
                 check_notch(layers_ref.cached(layer)?.as_ref(), dbu(*min_nm)?, limits)?
             }
-            Check::OffGrid { layer } => check_off_grid(
+            Check::OffGrid {
+                layer,
+                exclude_circles,
+            } => check_grid(
                 layers_ref.raw_readonly(layer)?.as_ref(),
                 dbu(deck.grid_nm)?,
+                *exclude_circles,
+                limits,
+            )?,
+            Check::Angle { layer, policy } => {
+                check_angles(layers_ref.raw_readonly(layer)?.as_ref(), *policy, limits)?
+            }
+            Check::Forbidden { layer } => {
+                check_forbidden(layers_ref.raw_readonly(layer)?.as_ref(), limits)?
+            }
+            Check::MaxWidth { layer, max_nm } => check_dimension(
+                layers_ref.cached(layer)?.as_ref(),
+                Dimension::MaxWidth(dbu(*max_nm)?),
+                limits,
+            )?,
+            Check::MaxEdge { layer, max_nm } => check_dimension(
+                layers_ref.cached(layer)?.as_ref(),
+                Dimension::MaxEdge(dbu(*max_nm)?),
+                limits,
+            )?,
+            Check::ExactSize { layer, size_nm } => check_dimension(
+                layers_ref.cached(layer)?.as_ref(),
+                Dimension::ExactSize(dbu(*size_nm)?),
+                limits,
+            )?,
+            Check::RoundPad {
+                layer,
+                allow_octagon,
+            } => check_dimension(
+                layers_ref.cached(layer)?.as_ref(),
+                Dimension::RoundPad {
+                    allow_octagon: *allow_octagon,
+                },
+                limits,
+            )?,
+            Check::MaxArea {
+                layer,
+                max_nm2,
+                global,
+            } => check_max_area(
+                layers_ref.cached(layer)?.as_ref(),
+                &area(*max_nm2),
+                *global,
                 limits,
             )?,
             Check::Density {

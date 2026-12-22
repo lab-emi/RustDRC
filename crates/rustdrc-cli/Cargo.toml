@@ -38,3 +38,7 @@ rustlayout-core = { path = "../../../RustLayout/crates/rustlayout-core" }
 [dev-dependencies]
 regex.workspace = true
 sha2.workspace = true
+
+[[test]]
+name = "maximal"
+path = "../../tests/maximal.rs"

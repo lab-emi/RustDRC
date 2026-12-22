@@ -190,4 +190,9 @@ mod tests;
 
 mod union_area;
 pub use union_area::UnionArea;
+mod artwork;
 mod clip;
+pub use artwork::{
+    AnglePolicy, Dimension, check_angles, check_dimension, check_forbidden, check_max_area,
+    circular,
+};

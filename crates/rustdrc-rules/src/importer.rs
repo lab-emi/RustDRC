@@ -469,7 +469,10 @@ fn klayout_check(
         },
         "ongrid" if args.len() == 1 => {
             deck.grid_nm = value;
-            Check::OffGrid { layer }
+            Check::OffGrid {
+                layer,
+                exclude_circles: false,
+            }
         }
         _ => return None,
     })

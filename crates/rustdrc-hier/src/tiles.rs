@@ -283,7 +283,11 @@ fn partition(region: &Region, core: BBox, limits: ResourceLimits) -> Result<(Reg
 
 fn needs_whole(deck: &Deck, name: &str, selectors: &mut BTreeSet<String>) -> bool {
     match &deck.layers[name] {
-        Layer::Size { .. } => true,
+        Layer::Size { .. } | Layer::Overlapping { .. } => true,
+        Layer::Squares { layer, .. } => {
+            selectors.insert(layer.clone());
+            needs_whole(deck, layer, selectors)
+        }
         Layer::Interacting { a, b } => {
             // A selection is local only for complete left-hand shells.
             selectors.insert(a.clone());
@@ -432,7 +436,7 @@ fn whole(
     let masks = layout.extract(&source_keys(deck, names.iter().copied())?, None, limits)?;
     let limits = limits.after_reserving(masks.values().map(Region::bytes).sum())?;
     let mut layers = Layers::new(deck, &masks, layout.units, limits).with_profile(&layout.profile);
-    let names:BTreeSet<_>=rules.iter().filter(|&&i|!matches!(&deck.rules[i].check,Check::OffGrid{layer} if matches!(deck.layers[layer],Layer::Gds{..}))).flat_map(|&i|deck.rules[i].check.layers()).collect();
+    let names:BTreeSet<_>=rules.iter().filter(|&&i|!matches!(&deck.rules[i].check,Check::OffGrid{layer,..} | Check::Angle{layer,..} | Check::Forbidden{layer} if matches!(deck.layers[layer],Layer::Gds{..}))).flat_map(|&i|deck.rules[i].check.layers()).collect();
     layers.precompute_outputs(&names.into_iter().collect::<Vec<_>>())?;
     run(&layers, layout, rules, suite, limits)
 }
@@ -535,6 +539,13 @@ fn off_grid(
     }
     let start = layout.profile.start();
     let grid = layout.units.dbu(deck.grid_nm)?;
+    let exclude = matches!(
+        deck.rules[ids[0]].check,
+        Check::OffGrid {
+            exclude_circles: true,
+            ..
+        }
+    );
     let mut by_key = BTreeMap::<_, Vec<_>>::new();
     for &i in ids {
         let key = source_keys(deck, deck.rules[i].check.layers())?
@@ -574,6 +585,9 @@ fn off_grid(
     };
     check.classify(layout.top);
     check.visit(layout.top, Transform::IDENTITY, &mut |key, shape| {
+        if exclude && rustdrc_geom::circular(&shape) {
+            return Ok(());
+        }
         let buffer = buffers.entry(key).or_default();
         buffer.push(shape);
         if buffer.len() >= 8192 {
@@ -588,6 +602,25 @@ fn off_grid(
         layout.profile.rule(&deck.rules[i], start);
     }
     Ok(found.into_iter().collect())
+}
+
+// A missing input can prove a zero result without allocating a halo,
+// even for a millimetre-scale optional device. Empty outer masks never
+// discharge an enclosure obligation.
+fn mask_empty(deck: &Deck, name: &str, present: &BTreeSet<LayerKey>) -> bool {
+    let empty = |s: &str| mask_empty(deck, s, present);
+    match &deck.layers[name] {
+        Layer::Gds {
+            gds_layer,
+            gds_datatype,
+        } => !present.contains(&LayerKey::new(*gds_layer, *gds_datatype)),
+        Layer::Or { a, b } | Layer::Xor { a, b } => empty(a) && empty(b),
+        Layer::And { a, b } | Layer::Overlapping { a, b } | Layer::Interacting { a, b } => {
+            empty(a) || empty(b)
+        }
+        Layer::Not { a, .. } => empty(a),
+        Layer::Size { layer, .. } | Layer::Squares { layer, .. } => empty(layer),
+    }
 }
 
 pub(crate) fn main_checks(
@@ -611,25 +644,67 @@ pub(crate) fn main_checks(
             "single_tile"
         });
     });
+    let mut raw = [Vec::new(), Vec::new()];
+    let mut artwork = Vec::new();
+    let mut ordinary = Vec::new();
+    let present: BTreeSet<_> = layout
+        .masters
+        .values()
+        .flat_map(|m| m.layers.keys().copied())
+        .collect();
+    for i in ids {
+        let c = &deck.rules[i].check;
+        match c {
+            Check::OffGrid {
+                layer,
+                exclude_circles,
+            } if matches!(deck.layers[layer], Layer::Gds { .. }) => {
+                raw[usize::from(*exclude_circles)].push(i)
+            }
+            Check::Angle { layer, .. } | Check::Forbidden { layer }
+                if matches!(deck.layers[layer], Layer::Gds { .. }) =>
+            {
+                artwork.push(i)
+            }
+            _ => {
+                let empty = |name: &str| mask_empty(deck, name, &present);
+                let pass = match c {
+                    Check::TwoLayerSpacing { a, b, .. } => empty(a) || empty(b),
+                    Check::Enclosure { inner, .. } | Check::EolEnclosure { inner, .. } => {
+                        empty(inner)
+                    }
+                    _ => empty(c.layers()[0]),
+                };
+                if !pass {
+                    ordinary.push(i);
+                }
+            }
+        }
+    }
+    let mut found = crate::artwork::evaluate(layout, deck, &artwork, limits)?;
+    for group in raw {
+        extend_findings(&mut found, off_grid(layout, deck, &group, limits)?, limits)?;
+    }
+    if ordinary.is_empty() {
+        return Ok(found);
+    }
     if grid.cores.len() <= 1 {
         layout.profile.hierarchy(|h| {
             h.tile_count = grid.cores.len();
             h.max_tile_shapes = layout.masters[&layout.top].shapes;
         });
-        return whole(layout, deck, &ids, Suite::Main, limits);
+        extend_findings(
+            &mut found,
+            whole(layout, deck, &ordinary, Suite::Main, limits)?,
+            limits,
+        )?;
+        return Ok(found);
     }
     let arbitrary = layout.arbitrary_layers();
-    let mut raw = Vec::new();
     let mut groups = BTreeMap::<_, Vec<usize>>::new();
     let mut global = BTreeMap::<_, Vec<usize>>::new();
-    for i in ids {
+    for i in ordinary {
         let check = &deck.rules[i].check;
-        if let Check::OffGrid { layer } = check
-            && matches!(deck.layers[layer], Layer::Gds { .. })
-        {
-            raw.push(i);
-            continue;
-        }
         let keys = source_keys(deck, check.layers())?;
         let required = match check {
             Check::WideMetalSpacing {
@@ -648,12 +723,14 @@ pub(crate) fn main_checks(
         if !arbitrary.is_disjoint(&keys)
             || whole
             || ((!selectors.is_empty() || matches!(check, Check::Enclosure { .. }))
+                && split_source(deck, check).is_none()
                 && cut_plan(deck, check).is_none())
             || matches!(
                 check,
                 Check::SameNetSpacing { .. }
-                    | Check::MinHoleArea { .. }
                     | Check::OffGrid { .. }
+                    | Check::Angle { .. }
+                    | Check::MaxArea { global: true, .. }
                     | Check::EolEnclosure { .. }
                     | Check::EolSpacing { .. }
             )
@@ -663,7 +740,6 @@ pub(crate) fn main_checks(
             groups.entry(required > 12_000).or_default().push(i);
         }
     }
-    let mut found = off_grid(layout, deck, &raw, limits)?;
 
     for ids in groups.into_values() {
         let batch = tile_group(layout, deck, &grid, &ids, limits)?;
@@ -697,6 +773,7 @@ fn cut_inputs<'a>(
     loop {
         match &deck.layers[name] {
             Layer::Gds { .. } => return Some(name),
+            Layer::Squares { layer, .. } => name = layer,
             Layer::And { a, b } | Layer::Not { a, b } | Layer::Interacting { a, b }
                 if matches!(deck.layers[b], Layer::Gds { .. }) =>
             {
@@ -709,6 +786,14 @@ fn cut_inputs<'a>(
 }
 
 fn cut_plan<'a>(deck: &'a Deck, check: &'a Check) -> Option<(&'a str, BTreeSet<&'a str>)> {
+    if let Check::ExactSize { layer, .. } | Check::MinArea { layer, .. } = check
+        && (matches!(check, Check::ExactSize { .. })
+            || matches!(deck.layers[layer], Layer::Squares { .. }))
+    {
+        let mut partners = BTreeSet::new();
+        let cut = cut_inputs(deck, layer, &mut partners)?;
+        return (!partners.contains(cut)).then_some((cut, partners));
+    }
     let (inner, outer) = match check {
         Check::Enclosure { outer, inner, .. } => (inner, outer),
         Check::TwoLayerSpacing { a, b, .. }
@@ -732,7 +817,6 @@ fn cut_checks<'a>(
     plans: &BTreeMap<&'a str, Cuts<'a>>,
     source: &Layers<'_>,
     owned: &mut Layers<'_>,
-    support: Option<&BTreeMap<&str, usize>>,
     limits: ResourceLimits,
 ) -> Result<Vec<RuleFinding>> {
     let mut found = Vec::new();
@@ -740,11 +824,7 @@ fn cut_checks<'a>(
         let empty = BTreeMap::new();
         let mut group =
             Layers::new(deck, &empty, layout.units, limits).with_profile(&layout.profile);
-        let cuts = if let Some(offset) = support {
-            owned.cached(name)?.select(|i| i >= offset[name])
-        } else {
-            owned.cached(name)?.as_ref().clone()
-        };
+        let cuts = owned.cached(name)?.as_ref().clone();
         group.set(name, cuts)?;
         for &mask in &plan.masks {
             group.set(mask, source.cached(mask)?.as_ref().clone())?;
@@ -755,9 +835,7 @@ fn cut_checks<'a>(
             for layer in rule.layers() {
                 group.get(layer)?;
             }
-            if let Check::TwoLayerSpacing { a, .. } = rule
-                && support.is_none()
-            {
+            if let Check::TwoLayerSpacing { a, .. } = rule {
                 // Both operands must be complete for the ordinary pair pass.
                 owned.set(a, group.cached(a)?.as_ref().clone())?;
             } else {
@@ -771,6 +849,214 @@ fn cut_checks<'a>(
         )?;
     }
     Ok(found)
+}
+
+/// Pack large layers in bounded waves. The all-layers estimate often exceeds
+/// the budget even when several independent joins can run together.
+fn stitch<'a>(
+    pieces: &mut BTreeMap<&'a str, Pieces>,
+    names: BTreeSet<&'a str>,
+    boundary: &mut Layers<'_>,
+    limits: ResourceLimits,
+) -> Result<()> {
+    let mut pending: Vec<_> = names
+        .into_iter()
+        .map(|name| {
+            let mut p = pieces.remove(name).unwrap_or_default();
+            p.parts
+                .sort_unstable_by_key(|(point, ..)| (point.y, point.x));
+            let mut end = 0;
+            let ends = p
+                .parts
+                .iter()
+                .filter(|(_, r, _)| !r.is_empty())
+                .map(|(_, r, _)| {
+                    end += r.len();
+                    end
+                })
+                .collect();
+            boundary.tile_ends.insert(name.to_owned(), ends);
+            let work = p.stitch_budget();
+            (name, p, work)
+        })
+        .collect();
+    pending.sort_unstable_by_key(|(name, _, work)| (*work, *name));
+    while !pending.is_empty() {
+        let retained =
+            pending.iter().map(|(_, p, _)| p.bytes()).sum::<usize>() + boundary.retained_bytes();
+        let mut spare = limits.after_reserving(retained)?.max_memory_bytes;
+        let mut wave = Vec::new();
+        for i in (0..pending.len()).rev() {
+            let cost = pending[i].2.saturating_sub(pending[i].1.bytes());
+            if cost <= spare {
+                spare -= cost;
+                wave.push(pending.remove(i));
+            }
+        }
+        if wave.is_empty() {
+            let (name, p, _) = pending.pop().expect("pending layer");
+            let task = limits.after_reserving(retained - p.bytes())?;
+            boundary.set(name, p.finish(task)?)?;
+        } else {
+            let regions = wave
+                .into_par_iter()
+                .map(|(name, p, bytes)| {
+                    let task = ResourceLimits {
+                        max_memory_bytes: bytes,
+                        ..limits
+                    };
+                    Ok((name, p.finish(task)?))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (name, r) in regions {
+                boundary.set(name, r)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replay only restored cuts. Independent plans with disjoint partner masks
+/// can derive and query in parallel without racing shared OnceLock builders.
+fn replay_cuts<'a>(
+    layout: &Layout,
+    deck: &Deck,
+    plans: &BTreeMap<&'a str, Cuts<'a>>,
+    boundary: &mut Layers<'_>,
+    found: &mut Vec<RuleFinding>,
+    limits: ResourceLimits,
+) -> Result<()> {
+    let _timer = layout.profile.stage("main_cut_replay_ms");
+    let mut pending: Vec<_> = plans.iter().collect();
+    while !pending.is_empty() {
+        let mut masks = BTreeSet::new();
+        let mut wave = Vec::new();
+        let scratch = limits.after_reserving(boundary.retained_bytes() + found.len() * 512)?;
+        let width = (scratch.max_memory_bytes / (2 << 30))
+            .clamp(1, 4)
+            .min(rayon::current_num_threads());
+        pending.retain(|&(&name, plan)| {
+            if wave.len() >= width || masks.contains(name) || !masks.is_disjoint(&plan.masks) {
+                return true;
+            }
+            masks.extend(&plan.masks);
+            masks.insert(name);
+            wave.push((name, plan));
+            false
+        });
+        let per_task = scratch.max_memory_bytes / wave.len();
+        let batches = wave
+            .into_par_iter()
+            .map(|(name, plan)| {
+                let raw = boundary.cached(name)?;
+                let first = boundary.ends(name).last().copied().unwrap_or_default();
+                if first == raw.len() {
+                    return Ok(Vec::new());
+                }
+                let empty = BTreeMap::new();
+                // The input masks are shared and already charged above. Layers
+                // also charges them locally, so add back only those borrowed bytes.
+                let mut borrowed = 0;
+                for &mask in &plan.masks {
+                    borrowed += boundary.cached(mask)?.bytes();
+                }
+                let task = ResourceLimits {
+                    max_memory_bytes: per_task + borrowed,
+                    ..limits
+                };
+                let mut group =
+                    Layers::new(deck, &empty, layout.units, task).with_profile(&layout.profile);
+                group.set(name, raw.select(|i| i >= first))?;
+                for &mask in &plan.masks {
+                    group.set(mask, boundary.cached(mask)?.as_ref().clone())?;
+                }
+                for &i in &plan.rules {
+                    for layer in deck.rules[i].check.layers() {
+                        group.get(layer)?;
+                    }
+                }
+                run(&group, layout, &plan.rules, Suite::Main, task)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for items in batches {
+            extend_findings(found, items, limits)?;
+        }
+        for name in masks {
+            if !pending.iter().any(|(_, p)| p.masks.contains(name)) {
+                boundary.release_indices(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Group unary and pair checks by their first layer. Keep related width,
+/// spacing and notch queries together and retire each tree at last use.
+fn replay_local(
+    layout: &Layout,
+    deck: &Deck,
+    ids: &[usize],
+    boundary: &mut Layers<'_>,
+    found: &mut Vec<RuleFinding>,
+    limits: ResourceLimits,
+) -> Result<()> {
+    let _timer = layout.profile.stage("main_local_replay_ms");
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &i in ids {
+        groups
+            .entry(deck.rules[i].check.layers()[0])
+            .or_default()
+            .push(i);
+    }
+    let mut jobs: Vec<_> = groups
+        .into_iter()
+        .map(|(name, group)| {
+            let r = boundary.cached(name)?;
+            Ok((r.index_reserve(true, true), group))
+        })
+        .collect::<Result<_>>()?;
+    jobs.sort_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    let mut remaining = BTreeMap::new();
+    for &i in ids {
+        for name in deck.rules[i].check.layers() {
+            *remaining.entry(name).or_insert(0) += 1;
+        }
+    }
+    for wave in jobs.chunks(4) {
+        let ids: Vec<_> = wave
+            .iter()
+            .flat_map(|(_, group)| group.iter().copied())
+            .collect();
+        extend_findings(
+            found,
+            run(boundary, layout, &ids, Suite::Main, limits)?,
+            limits,
+        )?;
+        for i in ids {
+            for name in deck.rules[i].check.layers() {
+                let left = remaining.get_mut(name).expect("planned layer");
+                *left -= 1;
+                if *left == 0 {
+                    boundary.release_indices(name);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Classify both sides of a square/bar separation on complete shells.
+// A clipped bar can look like a square, or vice versa.
+fn split_source<'a>(deck: &'a Deck, check: &Check) -> Option<&'a str> {
+    let Check::TwoLayerSpacing { a, b, .. } = check else {
+        return None;
+    };
+    let (Layer::Squares { layer: x, .. }, Layer::Squares { layer: y, .. }) =
+        (&deck.layers[a], &deck.layers[b])
+    else {
+        return None;
+    };
+    (x == y && matches!(deck.layers[x], Layer::Gds { .. })).then_some(x)
 }
 
 fn tile_group(
@@ -787,6 +1073,7 @@ fn tile_group(
     let mut plans = BTreeMap::<&str, Cuts<'_>>::new();
     let mut outputs = BTreeSet::<&str>::new();
     let mut targets = BTreeSet::<&str>::new();
+    let mut classify = BTreeSet::new();
     for &i in ids {
         let c = &deck.rules[i].check;
         let reach = layout.units.dbu(c.halo_nm())?;
@@ -794,6 +1081,13 @@ fn tile_group(
         // either strictly inside the core, or restored by seam replay.
         // Only the spacing reach can bring another shell into the pair.
         halo = halo.max(reach.saturating_add(1));
+        if let Some(source) = split_source(deck, c) {
+            classify.extend(c.layers());
+            outputs.insert(source);
+            neighbors.entry(source).or_default().push((source, reach));
+            local.push(i);
+            continue;
+        }
         if let Some((cut, partners)) = cut_plan(deck, c) {
             let plan = plans.entry(cut).or_default();
             plan.rules.push(i);
@@ -812,7 +1106,7 @@ fn tile_group(
         }
         targets.extend(c.layers());
         match c {
-            Check::MinArea { .. } => {
+            Check::MinArea { .. } | Check::MinHoleArea { .. } => {
                 measured.push(i);
                 continue;
             }
@@ -848,16 +1142,16 @@ fn tile_group(
             let mut layers =
                 Layers::new(deck, &masks, layout.units, scratch).with_profile(&layout.profile);
             layers.precompute_outputs(&targets)?;
+            layers.measure_window = Some(window);
             let mut redo = BTreeSet::new();
             let mut hits = run(&layers, layout, &measured, Suite::Main, scratch)?;
             hits.retain(|f| {
                 let b = f.finding.bbox_dbu;
-                // MinArea only emits components BELOW the threshold. A larger
+                // Material and void checks emit only small components. A larger
                 // clipped component proves pass by inclusion. A small cut piece
                 // touching the core needs a full-component measurement.
                 if !strict(window, b) {
-                    if b.touches(core) && matches!(deck.rules[f.rule].check, Check::MinArea { .. })
-                    {
+                    if b.touches(core) {
                         redo.insert(f.rule);
                     }
                     return false;
@@ -880,7 +1174,7 @@ fn tile_group(
             }
             drop(_timer);
             hits.extend(cut_checks(
-                layout, deck, &plans, &layers, &mut inner, None, scratch,
+                layout, deck, &plans, &layers, &mut inner, scratch,
             )?);
             let _timer = layout.profile.stage("tiling_ms");
             for plan in plans.values() {
@@ -914,6 +1208,9 @@ fn tile_group(
                 boundary.push((name, support, seams));
             }
             drop(_timer);
+            for &name in &classify {
+                inner.get(name)?;
+            }
             hits.extend(run(&inner, layout, &local, Suite::Main, scratch)?);
             Ok((core, n, hits, boundary, redo))
         },
@@ -933,56 +1230,22 @@ fn tile_group(
         let empty = BTreeMap::new();
         let mut boundary =
             Layers::new(deck, &empty, layout.units, limits).with_profile(&layout.profile);
-        let mut support = BTreeMap::new();
         let mut replay_names = outputs.clone();
         replay_names.extend(local.iter().flat_map(|&i| deck.rules[i].check.layers()));
-        let stitch = layout.profile.stage("main_stitch_ms");
-        let pending: Vec<_> = replay_names
-            .into_iter()
-            .map(|name| {
-                let parts = pieces.remove(name).unwrap_or_default();
-                support.insert(name, parts.complete_len);
-                let bytes = parts.stitch_budget();
-                (name, parts, bytes)
-            })
-            .collect();
-        let budget = pending.iter().fold(0usize, |n, x| n.saturating_add(x.2));
-        if budget <= limits.max_memory_bytes && pending.len() > 1 {
-            let regions: Vec<_> = pending
-                .into_par_iter()
-                .map(|(name, parts, bytes)| {
-                    let task = ResourceLimits {
-                        max_memory_bytes: bytes,
-                        ..limits
-                    };
-                    Ok((name, parts.finish(task)?))
-                })
-                .collect::<Result<_>>()?;
-            for (name, region) in regions {
-                boundary.set(name, region)?;
-            }
-        } else {
-            for (name, parts, _) in pending {
-                boundary.set(name, parts.finish(limits)?)?;
-            }
-        }
-        drop(stitch);
-        let mut anchors = Layers::new(deck, &empty, layout.units, limits);
-        for &name in plans.keys() {
-            anchors.set(name, boundary.cached(name)?.as_ref().clone())?;
-        }
-        let cuts = cut_checks(
-            layout,
-            deck,
-            &plans,
-            &boundary,
-            &mut anchors,
-            Some(&support),
-            limits,
+        replay_names.retain(|name| !classify.contains(name));
+        let timer = layout.profile.stage("main_stitch_ms");
+        stitch(
+            &mut pieces,
+            replay_names,
+            &mut boundary,
+            limits.after_reserving(found.len() * 512)?,
         )?;
-        extend_findings(&mut found, cuts, limits)?;
-        let replay = run(&boundary, layout, &local, Suite::Main, limits)?;
-        extend_findings(&mut found, replay, limits)?;
+        drop(timer);
+        replay_cuts(layout, deck, &plans, &mut boundary, &mut found, limits)?;
+        for name in classify {
+            boundary.get(name)?;
+        }
+        replay_local(layout, deck, &local, &mut boundary, &mut found, limits)?;
     }
     found.retain(|f| !retry.contains(&f.rule));
     for i in retry {

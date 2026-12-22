@@ -1107,6 +1107,11 @@ pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<
         return Ok(shells.into_iter().map(|(shape, _)| shape).collect());
     }
     let index = SpatialIndex::new(shells.iter().map(|(shape, _)| shape.bbox()));
+    // A clipped exterior may contain thousands of islands. Borrow the
+    // immutable contours while assigning ring owners and avoid scanning
+    // every edge of the exterior once per island.
+    let mut assigned = vec![Vec::new(); shells.len()];
+    let indexed: Vec<_> = shells.iter().map(|(s, _)| IndexedShape::new(s)).collect();
     for hole in holes {
         let bbox = BBox::bounds(hole.iter().copied())
             .ok_or_else(|| Error::new("geometry.open_boundary", "empty hole boundary"))?;
@@ -1117,7 +1122,7 @@ pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<
         index.visit(bbox, |i| {
             let (shape, _) = &shells[i];
             if shape.bbox().contains(bbox)
-                && shape.contains_twice(x, y)
+                && indexed[i].contains_twice(x, y)
                 && owner.is_none_or(|j: usize| shape.area2() < shells[j].0.area2())
             {
                 owner = Some(i);
@@ -1130,7 +1135,11 @@ pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<
                 "could not locate hole within a polygon shell",
             )
         })?;
-        shells[owner].1.push(hole);
+        assigned[owner].push(hole);
+    }
+    drop(indexed);
+    for ((_, holes), rings) in shells.iter_mut().zip(assigned) {
+        *holes = rings;
     }
     shells
         .into_iter()

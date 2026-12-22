@@ -89,6 +89,9 @@ rustdrc check --layout chip.gds --pdk ihp-sg13g2 --top CHIP \
 # Run all suites (main, antenna, density, latchup)
 rustdrc check --gds chip.gds --pdk gf180 --suite all --format json
 
+# Opt into the expanded IHP screening deck for a trusted full chip
+rustdrc check --layout chip.gds --pdk ihp --suite all --deck-profile maximal --full-chip --json
+
 # Import an external KLayout .drc or Magic .tech rule deck
 rustdrc import-deck --klayout-drc rules.drc --out deck.json
 rustdrc import-deck --magic-tech process.tech --out deck.json
@@ -97,6 +100,10 @@ rustdrc import-deck --magic-tech process.tech --out deck.json
 Supported PDKs (case-insensitive aliases): `ihp-sg13g2` (`sg13g2`, `ihp`), `sky130A` (`sky130`), `gf180mcuD` (`gf180`). Supported suites: `main`, `antenna`, `density`, `latchup`, `all`. Global options: `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, `$RUSTEDA_DEVICE`), `--threads <N>` (default `0` = all logical CPUs), `--format <text|json>`, `-q`/`--quiet`, `-v`/`--verbose`. Exit codes: `0` (clean), `1` (violations), `2` (invalid or unverified input with diagnostic code and `null` violation total).
 
 ---
+
+## IHP SG13G2 profiles
+
+The default `--deck-profile standard` keeps the 148-rule IHP deck. The opt-in `maximal` profile has 668 checks, including the expanded artwork, cut, filler, pin, density and diode checks. See [profile selection and limitations](docs/cli.md#ihp-sg13g2-deck-profiles) before comparing the results with the official runsets.
 
 ## Full-chip measurements
 
@@ -127,7 +134,7 @@ cargo test --workspace --release -- --nocapture
 
 - **Exact integer-DBU geometry**: Accepts exact orthogonal unit-scale placements, integral array pitches, and even-width orthogonal paths with integer caps. Non-integral Boolean vertices (`geometry.non_integral_vertex`) and unsupported transforms return coded `unverified` diagnostics rather than silent approximations.
 - **Conservative over-flagging on stock stdcell internals**: In Phase 10, `RustDRC` recorded **0 false negatives** vs KLayout and Magic, while conservatively flagging some stock-foundry stdcell internal patterns (IHP DFF `M1.e`, GF180 `CO.6a`/`V1.3b`) where KLayout/Magic report 0 violations.
-- **Foundry signoff boundary**: Embedded decks cover core geometric, antenna, density, and screening latch-up rules across the three open PDKs (e.g., 103 IHP main checks vs. 306 total geometric/device checks in KLayout's full IHP deck); full foundry tapeout signoff still requires the foundry's official rule deck (`--verify referee` in `rusteda flow`). Imported decks preserve untranslated source lines and refuse checking until diagnostics are resolved.
+- **Foundry signoff boundary**: Embedded decks cover geometric, antenna, density and screening latch-up rules across the three open PDKs. Full foundry tapeout signoff still requires the foundry's official rule deck (`--verify referee` in `rusteda flow`). Imported decks preserve untranslated source lines and refuse checking until diagnostics are resolved.
 
 ## License
 

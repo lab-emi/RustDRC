@@ -40,7 +40,7 @@ impl Labels {
     }
 
     #[inline]
-    fn join(&self, a: u32, b: u32) {
+    pub(super) fn join(&self, a: u32, b: u32) {
         let (lo, hi) = (a.min(b), a.max(b));
         let high = &self.0[hi as usize];
         let mut a = self.0[lo as usize].load(Relaxed);
@@ -80,6 +80,37 @@ impl Labels {
         let region = &layer.region;
         limits.memory_for(region.len(), size_of::<u32>())?;
         let mut ids: Vec<_> = (0..region.len() as u32).collect();
+        // Sparse non-rectangular exceptions need their own closed contact
+        // tests, but must not force a full tree on a multi-million cut array.
+        if !region.all_rectangles() {
+            let scratch = limits.after_reserving(ids.capacity() * 4)?;
+            let extra = region.polygons();
+            scratch.memory_for(extra.len(), 128)?;
+            scratch
+                .after_reserving(extra.len() * 128)?
+                .memory(region.index_reserve(false, true))?;
+            let mut polys = Vec::with_capacity(extra.len());
+            ids.retain(|&i| {
+                if region.rect(i as usize).is_some() {
+                    true
+                } else {
+                    polys.push(i as usize);
+                    false
+                }
+            });
+            let index = rustdrc_geom::SpatialIndex::new(polys.iter().map(|&i| region.bounds(i)));
+            PolygonIndex::prepare(region);
+            let edges = PolygonIndex::new(region);
+            layer.nodes.par_iter().enumerate().try_for_each(|(i, &u)| {
+                index.visit(region.bounds(i), |j| {
+                    let k = polys[j];
+                    if k != i && edges.touches(i, &edges, k, true) {
+                        self.join(u, layer.nodes[k]);
+                    }
+                    Ok(())
+                })
+            })?;
+        }
         let bounds = |i: u32| region.bounds(i as usize);
         ids.par_sort_unstable_by_key(|&i| bounds(i).min);
         ids.par_chunks(CHUNK).for_each(|chunk| {
@@ -122,7 +153,7 @@ impl Labels {
         if a.region.is_empty() || b.region.is_empty() {
             return Ok(());
         }
-        if same && a.region.all_rectangles() && a.region.is_normalized() {
+        if same && a.region.polygons().len() <= a.region.len() / 1024 && a.region.is_normalized() {
             return self.rect_sweep(a, limits);
         }
         let (q, t) = if a.nodes.len() < b.nodes.len() {
@@ -130,6 +161,12 @@ impl Labels {
         } else {
             (a, b)
         };
+        if same && q.region.is_normalized() && super::contacts::corners(self, q, limits).is_some() {
+            return Ok(());
+        }
+        if !same && super::contacts::connect(self, q, t, limits).is_some() {
+            return Ok(());
+        }
         let (query, target) = (&q.nodes, &t.nodes);
         let (q, t) = (&q.region, &t.region);
         limits.memory(
@@ -150,8 +187,11 @@ impl Labels {
         let qi = PolygonIndex::new(q);
         query.par_iter().enumerate().try_for_each(|(i, &u)| {
             let rect = q.rect(i).is_some();
-            index.visit(q.bounds(i), |j| {
-                if (!same || j < i)
+            let b = q.bounds(i);
+            // Give the exact predicate to the smaller query. A single
+            // chip-wide shell must not serially test millions of contacts.
+            index.visit(b, |j| {
+                if (!same || (b.area(), i) < (t.bounds(j).area(), j))
                     && ((rect && t.rect(j).is_some()) || qi.touches(i, &ti, j, same))
                 {
                     self.join(u, target[j]);

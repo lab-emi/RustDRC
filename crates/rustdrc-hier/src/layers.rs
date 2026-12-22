@@ -18,6 +18,8 @@ pub struct Layers<'a> {
     cache: BTreeMap<String, Arc<Region>>,
     normalized_masks: BTreeMap<LayerKey, Arc<Region>>,
     retained: usize,
+    pub(crate) measure_window: Option<rustdrc_geom::BBox>,
+    pub(crate) tile_ends: BTreeMap<String, Vec<usize>>,
 }
 
 impl<'a> Layers<'a> {
@@ -36,6 +38,8 @@ impl<'a> Layers<'a> {
             cache: BTreeMap::new(),
             normalized_masks: BTreeMap::new(),
             retained: 0,
+            measure_window: None,
+            tile_ends: BTreeMap::new(),
         }
     }
 
@@ -199,6 +203,16 @@ impl<'a> Layers<'a> {
                             let input = this.cached(layer)?;
                             input.size(this.units.dbu(*dx_nm)?, this.units.dbu(*dy_nm)?, scratch)?
                         }
+                        Layer::Squares {
+                            layer,
+                            size_nm,
+                            invert,
+                        } => squares(this.cached(layer)?.as_ref(), *size_nm, *invert, this.units)?,
+                        Layer::Overlapping { a, b } => overlapping(
+                            this.cached(a)?.as_ref(),
+                            this.cached(b)?.as_ref(),
+                            scratch,
+                        )?,
                         Layer::Interacting { a, b } => {
                             let (a, b) = (this.cached(a)?, this.cached(b)?);
                             a.interacting(&b, scratch)?
@@ -297,6 +311,19 @@ impl<'a> Layers<'a> {
                 )?;
                 self.retain(result)?
             }
+            Layer::Squares {
+                layer,
+                size_nm,
+                invert,
+            } => {
+                let r = squares(self.get(layer)?.as_ref(), *size_nm, *invert, self.units)?;
+                self.retain(r)?
+            }
+            Layer::Overlapping { a, b } => {
+                let (a, b) = (self.get(a)?, self.get(b)?);
+                let r = overlapping(&a, &b, self.limits.after_reserving(self.retained_bytes())?)?;
+                self.retain(r)?
+            }
             Layer::Interacting { a, b } => {
                 let (a, b) = (self.get(a)?, self.get(b)?);
                 let result =
@@ -342,6 +369,19 @@ impl<'a> Layers<'a> {
         Ok(())
     }
 
+    pub(crate) fn release_indices(&mut self, name: &str) {
+        if let Some(region) = self.cache.get_mut(name) {
+            Arc::make_mut(region).release_indices();
+        }
+    }
+
+    pub(crate) fn ends(&self, name: &str) -> &[usize] {
+        self.tile_ends
+            .get(name)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     // Lazy indices can appear after retention. Charge the current sizes,
     // keeping the geometry balance independent of index construction.
     pub(crate) fn retained_bytes(&self) -> usize {
@@ -379,8 +419,11 @@ fn measure_depth<'d>(
         .ok_or_else(|| Error::new("deck.layer", format!("no layer {name}")))?;
     let d = match def {
         Layer::Gds { .. } => 0,
-        Layer::Size { layer, .. } => measure_depth(deck, layer, depths, visiting)? + 1,
-        Layer::Interacting { a, b }
+        Layer::Size { layer, .. } | Layer::Squares { layer, .. } => {
+            measure_depth(deck, layer, depths, visiting)? + 1
+        }
+        Layer::Overlapping { a, b }
+        | Layer::Interacting { a, b }
         | Layer::Or { a, b }
         | Layer::And { a, b }
         | Layer::Not { a, b }
@@ -397,4 +440,41 @@ fn measure_depth<'d>(
 
 fn region_bytes(value: &Region) -> usize {
     value.bytes().saturating_sub(value.index_bytes())
+}
+
+// not_outside retains whole pads. Edge or corner contact alone has no area.
+fn overlapping(a: &Region, b: &Region, limits: ResourceLimits) -> Result<Region> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(Region::default());
+    }
+    limits.memory_for(a.len() + b.len(), 128)?;
+    let mut keep = vec![false; a.len()];
+    let index = b.index();
+    for (i, k) in keep.iter_mut().enumerate() {
+        let bbox = a.bounds(i);
+        index.visit(bbox, |j| {
+            if !*k && bbox.intersection(b.bounds(j)).is_some_and(|r| r.area() > 0) {
+                *k = (a.rect(i).is_some() && b.rect(j).is_some())
+                    || !Region::new(vec![a.shape(i)])
+                        .boolean(&Region::new(vec![b.shape(j)]), Boolean::And, limits)?
+                        .is_empty();
+            }
+            Ok(())
+        })?;
+    }
+    Ok(a.select(|i| keep[i]))
+}
+
+fn squares(region: &Region, size: Option<i64>, invert: bool, units: Units) -> Result<Region> {
+    let size = size.map(|n| units.dbu(n)).transpose()?;
+    let keep = |i| {
+        region
+            .rect(i)
+            .is_some_and(|b| b.width() == b.height() && size.is_none_or(|n| b.width() == n))
+            != invert
+    };
+    if (0..region.len()).all(keep) {
+        return Ok(region.clone());
+    }
+    Ok(region.select(keep))
 }

@@ -71,6 +71,16 @@ pub fn check_min_width(
     min_width_dbu: i64,
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
+    check_min_width_from(region, min_width_dbu, 0, limits)
+}
+
+/// The leading complete shells already had their unary checks in the tile.
+pub fn check_min_width_from(
+    region: &Region,
+    min_width_dbu: i64,
+    first: usize,
+    limits: ResourceLimits,
+) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let target2 = Metric::Euclidean.target(min_width_dbu);
     limits.memory(region.index_reserve(false, true))?;
@@ -99,7 +109,7 @@ pub fn check_min_width(
         .into_par_iter()
         .map(|k| {
             let mut batch = Vec::new();
-            for i in k * 1024..region.len().min((k + 1) * 1024) {
+            for i in (k * 1024).max(first)..region.len().min((k + 1) * 1024) {
                 batch.extend(check_one(i)?);
             }
             Ok(batch)
@@ -118,15 +128,32 @@ pub fn check_notch(
     min_notch_dbu: i64,
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
+    check_notch_from(region, min_notch_dbu, 0, limits)
+}
+
+pub fn check_notch_from(
+    region: &Region,
+    min_notch_dbu: i64,
+    first: usize,
+    limits: ResourceLimits,
+) -> Result<Vec<Finding>> {
     let mut findings = Findings::new(limits);
     let target2 = Metric::Euclidean.target(min_notch_dbu);
     limits.memory(region.index_reserve(false, true))?;
     let polygons = PolygonIndex::new(region);
     let non_rects = region.polygons();
+    let skip = if first == 0 || non_rects.is_empty() {
+        0
+    } else {
+        (first..region.len())
+            .find_map(|i| region.polygon_index(i))
+            .unwrap_or(non_rects.len())
+    };
     if non_rects.len() >= 32 {
         let batches: Result<Vec<Vec<Finding>>> = non_rects
             .par_iter()
             .enumerate()
+            .skip(skip)
             .map(|(i, _)| boundary_gaps_vec(polygons.polygon(i), min_notch_dbu, false, &target2))
             .collect();
         for batch in batches? {
@@ -135,7 +162,7 @@ pub fn check_notch(
             }
         }
     } else {
-        for i in 0..non_rects.len() {
+        for i in skip..non_rects.len() {
             for f in boundary_gaps_vec(polygons.polygon(i), min_notch_dbu, false, &target2)? {
                 findings.push(f)?;
             }
@@ -514,6 +541,31 @@ pub fn check_spacing_with_labels(
     )
 }
 
+/// The packed prefix is ordered by tile. Within one tile all complete
+/// pairs were evaluated together. Cross-tile and restored pairs still need
+/// both full shells, in canonical order, for exact marker witnesses.
+pub fn check_replay_spacing(
+    region: &Region,
+    distance: i64,
+    metric: Metric,
+    ends: &[usize],
+    limits: ResourceLimits,
+) -> Result<Vec<Finding>> {
+    spacing(
+        region,
+        region,
+        true,
+        false,
+        distance,
+        metric,
+        limits,
+        |i, j| {
+            let k = ends.partition_point(|&end| end <= i);
+            ends.get(k).is_none_or(|&end| j >= end)
+        },
+    )
+}
+
 pub fn check_two_layer_spacing(
     a: &Region,
     b: &Region,
@@ -670,11 +722,18 @@ pub fn check_wide_metal_spacing(
     let run2 = i128::from(wide_length_dbu).pow(2);
     // Both witnesses must carry the full run. Avoid indexing tiny cuts
     // and filler shapes, even on layers that also contain a power grid.
-    let shapes: Vec<_> = region
+    limits.memory(region.index_reserve(false, true))?;
+    let polygons = PolygonIndex::new(region);
+    let (ids, shapes): (Vec<_>, Vec<_>) = region
         .iter()
-        .filter(|s| s.any_edge(|e| e.length_squared() >= run2))
+        .enumerate()
+        .filter(|(_, s)| s.any_edge(|e| e.length_squared() >= run2))
+        .unzip();
+    let indexed: Vec<_> = shapes
+        .iter()
+        .zip(ids)
+        .map(|(s, i)| polygons.get(i).unwrap_or_else(|| IndexedShape::new(s)))
         .collect();
-    let indexed: Vec<IndexedShape<'_>> = shapes.par_iter().map(IndexedShape::new).collect();
     let index = SpatialIndex::new(shapes.iter().map(Shape::bbox));
     let per_shape: Result<Vec<Vec<Finding>>> = shapes
         .par_iter()
@@ -1539,7 +1598,7 @@ impl<'a> IndexedShape<'a> {
 
     /// A closed rectangle touches fill if it contains any boundary point
     /// or, with no boundary inside, its center is in the constant-fill face.
-    fn touches_rect(&self, b: BBox) -> bool {
+    pub fn touches_rect(&self, b: BBox) -> bool {
         let intersects = |e: Edge| {
             e.manhattan()
                 || b.contains(BBox::from_points(e.start, e.start))
@@ -1574,7 +1633,7 @@ impl<'a> IndexedShape<'a> {
         }
     }
 
-    fn contains_twice(&self, x: i128, y: i128) -> bool {
+    pub(crate) fn contains_twice(&self, x: i128, y: i128) -> bool {
         let bbox = self.shape.bbox();
         let min_x2 = 2 * i128::from(bbox.min.x);
         let max_x2 = 2 * i128::from(bbox.max.x);
@@ -1778,6 +1837,38 @@ pub fn check_min_area(
     Ok(findings.items)
 }
 
+/// All void components in a rectangular window of normalized, clipped
+/// material. Reversing the edges exchanges fill and void. Only the frame
+/// can have coincident edges, which join_edges cancels before tracing.
+/// A caller must reconsider small components that reach the frame.
+pub fn check_hole_window(
+    region: &Region,
+    window: BBox,
+    min: &BigRational,
+    limits: ResourceLimits,
+) -> Result<Vec<Finding>> {
+    let count = region
+        .polygons()
+        .iter()
+        .map(Shape::vertex_count)
+        .sum::<usize>()
+        + 4 * (1 + region.len() - region.polygons().len());
+    limits.memory_for(count, 256)?;
+    let mut edges = Vec::with_capacity(count);
+    edges.extend(Shape::rectangle(window)?.edges());
+    for s in region.iter() {
+        debug_assert!(window.contains(s.bbox()));
+        s.visit_rings(|r| {
+            edges.extend(crate::primitives::ring_edges(r).map(|e| Edge::new(e.end, e.start)))
+        });
+    }
+    let mut hits = Findings::new(limits);
+    for hole in crate::clip::join_edges(edges, limits)? {
+        area_finding(&mut hits, hole.bbox(), hole.area2(), min)?;
+    }
+    Ok(hits.items)
+}
+
 pub fn check_min_hole_area(
     region: &Region,
     min_hole_area_dbu2: &BigRational,
@@ -1826,6 +1917,15 @@ pub fn check_off_grid(
     grid_dbu: i64,
     limits: ResourceLimits,
 ) -> Result<Vec<Finding>> {
+    check_grid(region, grid_dbu, false, limits)
+}
+
+pub fn check_grid(
+    region: &Region,
+    grid_dbu: i64,
+    exclude_circles: bool,
+    limits: ResourceLimits,
+) -> Result<Vec<Finding>> {
     if grid_dbu <= 0 {
         return Err(Error::new(
             "geometry.grid",
@@ -1835,6 +1935,9 @@ pub fn check_off_grid(
     let mut findings = Findings::new(limits);
     let mut vertices = std::collections::BTreeSet::new();
     for shape in region.iter() {
+        if exclude_circles && crate::circular(&shape) {
+            continue;
+        }
         let mut result = Ok(());
         shape.visit_rings(|ring| {
             for p in ring {

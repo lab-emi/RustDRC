@@ -12,6 +12,10 @@ pub struct RegionBuilder {
     polygons: Vec<Shape>,
     order: Vec<usize>,
     payload: usize,
+}
+
+#[derive(Default, Debug)]
+struct Indices {
     index: OnceLock<SpatialIndex>,
     edges: OnceLock<EdgeCache>,
 }
@@ -19,6 +23,7 @@ pub struct RegionBuilder {
 #[derive(Clone, Debug, Default)]
 pub struct Region {
     arena: Arc<RegionBuilder>,
+    indices: Arc<Indices>,
     pub(crate) normalized: bool,
 }
 
@@ -31,7 +36,8 @@ impl RegionBuilder {
     }
     pub fn bytes(&self) -> usize {
         size_of::<Self>()
-            + 2 * size_of::<usize>()
+            + size_of::<Indices>()
+            + 4 * size_of::<usize>()
             + self.rects.capacity() * size_of::<SmallBox>()
             + self.wide.capacity() * size_of::<BBox>()
             + self.polygons.capacity() * size_of::<Shape>()
@@ -81,6 +87,7 @@ impl RegionBuilder {
         self.order.shrink_to_fit();
         Region {
             arena: Arc::new(self),
+            indices: Arc::default(),
             normalized: false,
         }
     }
@@ -175,37 +182,45 @@ impl Region {
     }
     /// Cached indices belong to the immutable arena and are shared by clones.
     pub fn index(&self) -> &SpatialIndex {
-        self.arena
+        self.indices
             .index
             .get_or_init(|| SpatialIndex::serial((0..self.len()).map(|i| self.bounds(i))))
     }
 
     /// Build in parallel before dispatching readers. No locks span Rayon work.
     pub fn prepare_index(&self) {
-        if self.arena.index.get().is_none() {
+        if self.indices.index.get().is_none() {
             let index = SpatialIndex::new((0..self.len()).map(|i| self.bounds(i)));
-            let _ = self.arena.index.set(index);
+            let _ = self.indices.index.set(index);
         }
     }
 
     pub(crate) fn edge_cache(&self) -> &OnceLock<EdgeCache> {
-        &self.arena.edges
+        &self.indices.edges
+    }
+
+    /// End this query window without copying any geometry. Outstanding
+    /// readers of other clones keep their trees until they too leave scope.
+    pub fn release_indices(&mut self) {
+        if self.indices.index.get().is_some() || self.indices.edges.get().is_some() {
+            self.indices = Arc::default();
+        }
     }
 
     pub fn index_bytes(&self) -> usize {
-        self.arena.index.get().map_or(0, SpatialIndex::bytes)
-            + self.arena.edges.get().map_or(0, |e| e.bytes)
+        self.indices.index.get().map_or(0, SpatialIndex::bytes)
+            + self.indices.edges.get().map_or(0, |e| e.bytes)
     }
 
     /// Upper bound for additional retained index storage. A wide BVH uses
     /// 40 bytes per item and fewer than four 32-byte nodes per 12 items.
     pub fn index_reserve(&self, spatial: bool, edges: bool) -> usize {
-        let mut bytes = if spatial && !self.is_empty() && self.arena.index.get().is_none() {
+        let mut bytes = if spatial && !self.is_empty() && self.indices.index.get().is_none() {
             self.len().saturating_mul(64).saturating_add(128)
         } else {
             0
         };
-        if edges && self.arena.edges.get().is_none() {
+        if edges && self.indices.edges.get().is_none() {
             for s in self.polygons() {
                 bytes = bytes.saturating_add(size_of::<usize>());
                 let n = s.vertex_count();
@@ -301,6 +316,7 @@ impl Region {
                 ..Default::default()
             }),
             normalized: true,
+            indices: Arc::default(),
         }
     }
 }

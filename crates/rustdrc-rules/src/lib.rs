@@ -6,7 +6,7 @@ pub mod importer;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustdrc_geom::{Error, Metric, Result, WellSide};
+use rustdrc_geom::{AnglePolicy, Error, Metric, Result, WellSide};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,18 @@ impl Pdk {
             Self::Sky130A => "sky130A",
             Self::Gf180mcuD => "gf180mcuD",
         }
+    }
+
+    pub fn maximal(self) -> Result<Deck> {
+        if self != Self::IhpSg13g2 {
+            return Err(Error::new(
+                "deck.profile",
+                "maximal is available only for ihp-sg13g2",
+            ));
+        }
+        Deck::from_json(include_bytes!(
+            "../../../fixtures/pdk/ihp-sg13g2-maximal-drc-deck.json"
+        ))
     }
 
     pub fn builtin(self) -> Result<Deck> {
@@ -105,6 +117,18 @@ pub enum Layer {
         dx_nm: i64,
         dy_nm: i64,
     },
+    Squares {
+        layer: String,
+        #[serde(default)]
+        size_nm: Option<i64>,
+        #[serde(default)]
+        invert: bool,
+    },
+    /// Whole left polygons with positive area inside the right mask.
+    Overlapping {
+        a: String,
+        b: String,
+    },
     Interacting {
         a: String,
         b: String,
@@ -115,11 +139,12 @@ impl Layer {
     pub fn sources(&self) -> impl Iterator<Item = &str> {
         match self {
             Self::Gds { .. } => [None, None],
-            Self::Size { layer, .. } => [Some(layer.as_str()), None],
+            Self::Size { layer, .. } | Self::Squares { layer, .. } => [Some(layer.as_str()), None],
             Self::Or { a, b }
             | Self::And { a, b }
             | Self::Not { a, b }
             | Self::Xor { a, b }
+            | Self::Overlapping { a, b }
             | Self::Interacting { a, b } => [Some(a.as_str()), Some(b.as_str())],
         }
         .into_iter()
@@ -209,6 +234,38 @@ pub enum Check {
     },
     OffGrid {
         layer: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exclude_circles: bool,
+    },
+    Angle {
+        layer: String,
+        policy: AnglePolicy,
+    },
+    Forbidden {
+        layer: String,
+    },
+    MaxWidth {
+        layer: String,
+        max_nm: i64,
+    },
+    ExactSize {
+        layer: String,
+        size_nm: i64,
+    },
+    MaxEdge {
+        layer: String,
+        max_nm: i64,
+    },
+    MaxArea {
+        layer: String,
+        max_nm2: i64,
+        #[serde(default)]
+        global: bool,
+    },
+    RoundPad {
+        layer: String,
+        #[serde(default)]
+        allow_octagon: bool,
     },
     Density {
         layer: String,
@@ -262,6 +319,17 @@ impl Check {
             Self::MinHoleArea { .. } => "min_hole_area",
             Self::Notch { .. } => "notch",
             Self::OffGrid { .. } => "off_grid",
+            Self::Angle { policy, .. } => match policy {
+                AnglePolicy::Acute87 => "acute_corner",
+                AnglePolicy::OrthogonalOnly => "orthogonal_only",
+                AnglePolicy::OctilinearOnly => "octilinear_only",
+            },
+            Self::Forbidden { .. } => "forbidden",
+            Self::MaxWidth { .. } => "max_width",
+            Self::ExactSize { .. } => "exact_size",
+            Self::MaxEdge { .. } => "max_edge",
+            Self::MaxArea { .. } => "max_area",
+            Self::RoundPad { .. } => "round_pad",
             Self::Density { .. } => "density",
             Self::Latchup { .. } => "latchup",
             Self::Antenna { .. } => "antenna",
@@ -277,7 +345,14 @@ impl Check {
             | Self::MinArea { layer, .. }
             | Self::MinHoleArea { layer, .. }
             | Self::Notch { layer, .. }
-            | Self::OffGrid { layer }
+            | Self::OffGrid { layer, .. }
+            | Self::Angle { layer, .. }
+            | Self::Forbidden { layer }
+            | Self::MaxWidth { layer, .. }
+            | Self::ExactSize { layer, .. }
+            | Self::MaxArea { layer, .. }
+            | Self::MaxEdge { layer, .. }
+            | Self::RoundPad { layer, .. }
             | Self::Density { layer, .. }
             | Self::Antenna { layer, .. } => vec![layer],
             Self::TwoLayerSpacing { a, b, .. } => vec![a, b],
@@ -383,7 +458,13 @@ impl Check {
                     && diode_condition.is_none_or(|condition| condition.threshold_nm2 > 0)
                     && (*marker == AntennaMarker::Gate || *accumulation == Accumulation::Partial)
             }
-            Self::OffGrid { .. } => true,
+            Self::OffGrid { .. }
+            | Self::Angle { .. }
+            | Self::Forbidden { .. }
+            | Self::RoundPad { .. } => true,
+            Self::MaxWidth { max_nm, .. } | Self::MaxEdge { max_nm, .. } => pos(*max_nm),
+            Self::ExactSize { size_nm, .. } => pos(*size_nm),
+            Self::MaxArea { max_nm2, .. } => *max_nm2 > 0,
             _ => pos(self.halo_nm()),
         }
     }
@@ -555,6 +636,7 @@ impl Deck {
             }
             let expected = match rule.check {
                 Check::Antenna { .. } => Suite::Antenna,
+                Check::Forbidden { .. } if rule.suite == Suite::Antenna => Suite::Antenna,
                 Check::Density { .. } => Suite::Density,
                 Check::Latchup { .. } => Suite::Latchup,
                 _ => Suite::Main,
@@ -607,6 +689,14 @@ impl Deck {
         let mut h = 0;
         for input in layer.sources() {
             h = h.max(self.layer_halo(input, memo, visiting)?);
+        }
+        if let Layer::Squares {
+            size_nm: Some(size),
+            ..
+        } = layer
+            && !(1..=1_000_000_000).contains(size)
+        {
+            return Err(Error::new("deck.layer_size", "invalid square size"));
         }
         if let Layer::Size { dx_nm, dy_nm, .. } = layer {
             if dx_nm.unsigned_abs().max(dy_nm.unsigned_abs()) > 1_000_000_000 {
