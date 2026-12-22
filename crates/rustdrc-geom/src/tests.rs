@@ -210,3 +210,275 @@ fn well_shortest_path_cannot_cross_the_exterior() {
             .is_empty()
     );
 }
+
+#[test]
+fn density_union_matches_exact_clipping_across_bands() {
+    let limits = ResourceLimits::default();
+    let shapes = vec![
+        rectangle(-12, -9000, 3, 20000),
+        rectangle(-4, -6, 16, 30),
+        polygon(&[[-30, 0], [0, -30], [30, 0], [0, 30]]),
+        polygon(&[[0, 8190], [10, 8180], [20, 8190], [10, 8200]]),
+    ];
+    let windows = [
+        BBox::new(-100, -100, 100, 100),
+        BBox::new(-14, -4, 4, 8),
+        BBox::new(-5, 8100, 11, 8192),
+        BBox::new(-50, -9000, 100, 20000),
+        BBox::new(-20, -8, 2, 70),
+    ];
+    let mut sweep = UnionArea::new(&windows, limits).unwrap();
+    for s in &shapes {
+        sweep.add(s).unwrap();
+    }
+    let area = sweep.finish().unwrap();
+    let norm = Region::new(shapes).normalized(limits).unwrap();
+    for (i, &w) in windows.iter().enumerate() {
+        assert_eq!(
+            big(area[i]) / big(8),
+            crate::boolean::clipped_area(&norm.to_shapes(), w)
+        );
+    }
+}
+
+#[test]
+fn density_handles_fractional_crossings_and_rejects_non_octilinear_edges() {
+    let w = BBox::new(-2, -2, 4, 4);
+    let mut sweep = UnionArea::new(&[w], LIMITS).unwrap();
+    // Two area-2 diamonds overlap in half a square DBU.
+    for x in [0, 1] {
+        sweep
+            .add(&polygon(&[[x, 0], [x + 1, -1], [x + 2, 0], [x + 1, 1]]))
+            .unwrap();
+    }
+    assert_eq!(sweep.finish().unwrap(), [28]);
+    let mut sweep = UnionArea::new(&[w], LIMITS).unwrap();
+    assert_eq!(
+        sweep
+            .add(&polygon(&[[0, 0], [5, 0], [0, 3]]))
+            .unwrap_err()
+            .code,
+        "geometry.density_angle"
+    );
+}
+
+#[test]
+fn angled_well_certifies_both_reachable_and_distant_material() {
+    let domain = Region::new(vec![polygon(&[[50, 0], [100, 50], [50, 100], [0, 50]])]);
+    let taps = Region::new(vec![rectangle(46, 8, 54, 26)]);
+    let near = rectangle(38, 20, 43, 23);
+    let far = rectangle(45, 80, 55, 85);
+    let active = Region::new(vec![near, far.clone()]);
+    let gaps = check_latchup(&active, &domain, &taps, WellSide::Inside, 20, LIMITS).unwrap();
+    assert_eq!(gaps.len(), 1);
+    assert_eq!(gaps[0].bbox_dbu, far.bbox());
+}
+
+#[test]
+fn ambiguous_angled_coverage_never_becomes_a_rounded_verdict() {
+    // Cutting the diagonal boxes removes the narrow channel altogether.
+    // The upper and lower bounds then disagree on the active polygon.
+    let channel = Region::new(vec![polygon(&[[0, 0], [60, 60], [60, 61], [0, 1]])]);
+    let tap = Region::new(vec![polygon(&[[10, 10], [14, 14], [14, 15], [10, 11]])]);
+    let active = Region::new(vec![polygon(&[[18, 18], [22, 22], [22, 23], [18, 19]])]);
+    let e = check_latchup(&active, &channel, &tap, WellSide::Inside, 20, LIMITS).unwrap_err();
+    assert_eq!(e.code, "geometry.not_manhattan");
+}
+
+#[test]
+fn compact_rectangles_keep_full_dbu_range_and_mixed_order() {
+    let v: Vec<_> = (0..1000)
+        .map(|i| rectangle(i * 3, -5, i * 3 + 2, 5))
+        .collect();
+    let r = Region::new(v.clone());
+    assert_eq!(r.bytes() - Region::default().bytes(), 16 * v.len());
+    assert!(r.index().bytes() <= 26 * v.len());
+    let far = 1_i64 << 43;
+    let v = vec![
+        v[0].clone(),
+        rectangle(-far, -far, -far + 3, -far + 6),
+        polygon(&[[0, 0], [5, 5], [0, 10]]),
+        rectangle(i32::MAX as i64, 0, far, 1),
+        v[1].clone(),
+    ];
+    let r = Region::new(v.clone());
+    assert_eq!(r.to_shapes(), v);
+    let idx = r.index();
+    for q in &v {
+        let mut got = Vec::new();
+        idx.visit(q.bbox(), |i| {
+            got.push(i);
+            Ok(())
+        })
+        .unwrap();
+        got.sort_unstable();
+        let want: Vec<_> = v
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.bbox().touches(q.bbox()).then_some(i))
+            .collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn clipping_splits_concave_faces_and_opens_holes_without_rounding() {
+    let u = polygon(&[
+        [0, 0],
+        [12, 0],
+        [12, 12],
+        [9, 12],
+        [9, 4],
+        [3, 4],
+        [3, 12],
+        [0, 12],
+    ]);
+    assert_eq!(
+        u.clipped(BBox::new(-1, 6, 13, 9), LIMITS).unwrap(),
+        vec![rectangle(0, 6, 3, 9), rectangle(9, 6, 12, 9)]
+    );
+    let hole = Shape::polygon(
+        BBox::new(-10, -10, 10, 10).vertices().to_vec(),
+        vec![BBox::new(-5, -5, 5, 5).vertices().to_vec()],
+    )
+    .unwrap();
+    let diamond = polygon(&[[-10, 0], [0, -10], [10, 0], [0, 10]]);
+    for s in [hole, diamond, u] {
+        let mut pieces = Vec::new();
+        for x in [-20, 2] {
+            for y in [-20, 6] {
+                pieces.extend(s.clipped(BBox::new(x, y, x + 22, y + 26), LIMITS).unwrap());
+            }
+        }
+        let restored = Region::from_partition(RegionBuilder::default(), pieces, LIMITS).unwrap();
+        assert_eq!(restored.to_shapes(), vec![s]);
+    }
+}
+
+#[test]
+fn asymmetric_enclosure_covers_both_axes_and_preserves_failure_distance() {
+    let outer = Region::new(vec![rectangle(0, 0, 100, 100)]);
+    for dx in 0..=10 {
+        for dy in 0..=10 {
+            let inner = Region::new(vec![rectangle(dx, dy, 100 - dx, 100 - dy)]);
+            let findings = check_enclosure(&outer, &inner, 4, Some(8), LIMITS).unwrap();
+            let base = dx.min(dy);
+            let opposite = dx.max(dy);
+            if base >= 4 && opposite >= 8 {
+                assert!(findings.is_empty());
+            } else {
+                let (required, measured) = if base < 4 { (4, base) } else { (8, opposite) };
+                assert_eq!(findings.len(), 1);
+                assert_eq!(
+                    findings[0].measured,
+                    Some(Measurement::rational("dbu", measured.into(), 1))
+                );
+                assert_eq!(
+                    findings[0].required,
+                    Measurement::rational("dbu", required, 1)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn arena_indices_are_shared_charged_and_discarded_with_the_region() {
+    let mut outline = vec![[0, 0], [100, 0], [100, 50]];
+    for x in (1..=9).rev() {
+        outline.extend([
+            [x * 10, 50],
+            [x * 10, 40],
+            [x * 10 - 5, 40],
+            [x * 10 - 5, 50],
+        ]);
+    }
+    outline.push([0, 50]);
+    let r = Region::new(vec![polygon(&outline), rectangle(110, 0, 120, 5)]);
+    let clone = r.clone();
+    let before = r.bytes();
+    let reserve = r.index_reserve(true, true);
+    rayon::join(
+        || {
+            r.index();
+            PolygonIndex::new(&r);
+        },
+        || {
+            PolygonIndex::new(&clone);
+            clone.index();
+        },
+    );
+    assert!(std::ptr::eq(r.index(), clone.index()));
+    assert_eq!(r.bytes(), before + r.index_bytes());
+    assert!(r.index_bytes() > r.index().bytes() && r.index_bytes() <= reserve);
+    assert_eq!(clone.index_reserve(true, true), 0);
+    drop(r);
+    assert!(PolygonIndex::new(&clone).get(0).unwrap().has_edge_index());
+    assert_eq!(clone.select(|_| true).index_bytes(), 0);
+}
+
+#[test]
+fn disjoint_column_sweep_rejects_late_cross_column_overlaps() {
+    let mut shapes: Vec<_> = (0..300)
+        .flat_map(|i| {
+            let y = i * 20;
+            [
+                rectangle(0, y, 10, y + 4),
+                rectangle(4, y + 5, 9, y + 10),
+                rectangle(8, y + 12, 12, y + 16),
+            ]
+        })
+        .collect();
+    let clean = Region::new(shapes.clone());
+    assert_eq!(
+        clean.isolated_rects(LIMITS).unwrap().unwrap().area2(),
+        clean.area2()
+    );
+    shapes.push(rectangle(9, 5983, 11, 5989));
+    let dirty = Region::new(shapes);
+    assert!(dirty.isolated_rects(LIMITS).unwrap().is_none());
+    assert_eq!(dirty.normalized(LIMITS).unwrap().area2(), dirty.area2() - 2);
+}
+
+#[test]
+fn parallel_seam_trace_preserves_corner_turns_and_hole_ownership() {
+    // At the shared point of each pair there are two outgoing edges.
+    let mut expected = Vec::new();
+    let mut pieces = Vec::new();
+    for x in (0..40960).step_by(10) {
+        expected.push(rectangle(x, 0, x + 4, 4));
+        expected.push(rectangle(x + 4, 4, x + 8, 8));
+        pieces.push(rectangle(x, 0, x + 2, 4));
+        pieces.push(rectangle(x + 2, 0, x + 4, 4));
+        pieces.push(rectangle(x + 4, 4, x + 8, 8));
+    }
+    let bounds = BBox::new(-20, -20, -2, 10);
+    let hole = BBox::new(-18, -15, -4, 5);
+    expected
+        .push(Shape::polygon(bounds.vertices().to_vec(), vec![hole.vertices().to_vec()]).unwrap());
+    pieces.extend([
+        rectangle(-20, -20, -2, -15),
+        rectangle(-20, 5, -2, 10),
+        rectangle(-20, -15, -18, 5),
+        rectangle(-4, -15, -2, 5),
+    ]);
+    pieces.reverse();
+    expected.sort_unstable();
+    for threads in [1, 4] {
+        let mut actual = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| {
+                Region::from_partition(
+                    RegionBuilder::default(),
+                    pieces.clone(),
+                    ResourceLimits::default(),
+                )
+                .unwrap()
+                .to_shapes()
+            });
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+}

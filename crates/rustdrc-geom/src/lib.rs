@@ -3,14 +3,17 @@
 //! Integer layout geometry. The Cartesian y axis points up, and oriented
 //! boundaries have material on their left.
 
+mod arena;
 mod boolean;
 mod checks;
 mod density;
 mod distance;
 mod index;
+mod octilinear;
 mod primitives;
 
-pub use boolean::{Boolean, Component, Region};
+pub use arena::{Region, RegionBuilder};
+pub use boolean::{Boolean, Component};
 pub use checks::*;
 pub use density::{density_workload_profile, window_areas_with_device};
 pub use distance::{Metric, Perimeter};
@@ -184,3 +187,7 @@ impl Finding {
 
 #[cfg(test)]
 mod tests;
+
+mod union_area;
+pub use union_area::UnionArea;
+mod clip;

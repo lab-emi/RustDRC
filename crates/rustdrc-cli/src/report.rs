@@ -35,6 +35,8 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wall_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<rustdrc_hier::Timing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Diagnostic>,
 }
 
@@ -94,6 +96,7 @@ impl Report {
             violations,
             device: None,
             wall_ms: None,
+            timing: None,
             diagnostic: None,
         }
     }
@@ -115,6 +118,7 @@ impl Report {
             violations: Vec::new(),
             device: None,
             wall_ms: None,
+            timing: None,
             diagnostic: Some(Diagnostic {
                 code: error.code,
                 message: error.message,

@@ -5,13 +5,13 @@ description: Clean-room pure-Rust GDSII/OASIS Design Rule Checking (DRC), proces
 
 # RustDRC
 
-Clean-room, 100% pure-Rust hierarchical and Hilbert-tiled Design Rule Checking (DRC), process-order antenna checking, density, and latch-up verification for GDSII and OASIS layouts across **IHP SG13G2**, **SKY130A**, and **GF180MCU D**.
+Clean-room, 100% pure-Rust hierarchical and halo-tiled Design Rule Checking (DRC), process-order antenna checking, density, and latch-up verification for GDSII and OASIS layouts across **IHP SG13G2**, **SKY130A**, and **GF180MCU D**.
 
 [All RustEDA modules](https://lab-emi.github.io/RustEDA/) · [Phase 10 Campaign](https://lab-emi.github.io/RustEDA/benchmarks/phase10-pure-rust-campaign/) · [Architecture](architecture.md) · [CLI Reference](cli.md) · [Benchmarks](benchmarks.md)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/rustdrc-banner.svg">
-  <img src="assets/rustdrc-banner.gif" alt="RustDRC pipeline: GDSII and OASIS layouts with strict PDK rule decks feed hierarchical master caching, Hilbert halo-tiled scanline booleans, and process-order antenna checking to emit deterministic JSON, KLayout RDB, and RustLayout overlays" width="1200">
+  <img src="assets/rustdrc-banner.gif" alt="RustDRC pipeline: GDSII and OASIS layouts with strict PDK rule decks feed indexed layout masters, clipped halo tiles, and process-order antenna checking to emit deterministic JSON, KLayout RDB, and RustLayout overlays" width="1200">
 </picture>
 
 ## Highlights (Apple M6, 12 Cores, Same-Host, 2026-12-22)

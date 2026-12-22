@@ -14,3 +14,7 @@ rusteda-compute.workspace = true
 rustlayout-core = { path = "../../../RustLayout/crates/rustlayout-core" }
 rustlayout-gds = { path = "../../../RustLayout/crates/rustlayout-gds" }
 num-rational.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

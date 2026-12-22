@@ -1,0 +1,128 @@
+{
+  "06_tt_ihp25a": {
+    "repo": "TO_Apr2025",
+    "revision": "63e203a0eccfb6028a1a0a8364553e4e979b55b3",
+    "path": "TTIHP25a/gds/FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.zip",
+    "volumes": [
+      [
+        "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.z01",
+        52428800,
+        "2b3851caf759340b5435dbe20b359d7f3511ce4f"
+      ],
+      [
+        "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.z02",
+        52428800,
+        "08143e062d97006a072cc320432c3f18311fad57"
+      ],
+      [
+        "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.z03",
+        52428800,
+        "1cc1fbec138457a757ad825fda3d16a1099719ef"
+      ],
+      [
+        "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.z04",
+        52428800,
+        "e494cc4602aeace8a17f02395ededb78780a18fe"
+      ],
+      [
+        "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds.zip",
+        17252094,
+        "48d9e11cf2e94a2c75bd0b1302ed3850e9aaaedf"
+      ]
+    ],
+    "bytes": 1150595892,
+    "source_bytes": 226967294,
+    "filename": "FMD_QNC_06_tt_ihp25a_ae4d2f9e.gds",
+    "git_blob": "2070b1538b30f683e1e8a678759c19f9c82e1d88"
+  },
+  "TTIHP25b": {
+    "repo": "TO_Sep2025",
+    "revision": "113f1ab0426024b343a74071b34aee6d12de2b3e",
+    "path": "TTIHP25b/design_data/gds/FMD_QNC_TTIHP25b.gds.zip",
+    "volumes": [
+      [
+        "FMD_QNC_TTIHP25b.gds.zip",
+        89710246,
+        "0bec981d2de35099775eabc55556e367cb08b18e"
+      ]
+    ],
+    "bytes": 459070644,
+    "source_bytes": 89710246,
+    "filename": "FMD_QNC_TTIHP25b.gds",
+    "git_blob": "ffaaf0e961a2e61ea68a50ce2efdce4c6a052931"
+  },
+  "TTIHP25b_oas": {
+    "repo": "TO_Sep2025",
+    "revision": "113f1ab0426024b343a74071b34aee6d12de2b3e",
+    "path": "TTIHP25b/design_data/oas/FMD_QNC_TTIHP25b.oas",
+    "volumes": [
+      [
+        "FMD_QNC_TTIHP25b.oas",
+        13615660,
+        "2e2552dbfc618b06db0cb44a6da25a944212ab20"
+      ]
+    ],
+    "bytes": 13615660,
+    "source_bytes": 13615660,
+    "filename": "FMD_QNC_TTIHP25b.oas",
+    "git_blob": "2e2552dbfc618b06db0cb44a6da25a944212ab20"
+  },
+  "02_tt_ihp0p2": {
+    "repo": "TO_Apr2025",
+    "revision": "63e203a0eccfb6028a1a0a8364553e4e979b55b3",
+    "path": "TTIHP0p2/gds/FMD_QNC_02_tt_ihp0p2_d6e9a179.gds.zip",
+    "volumes": [
+      [
+        "FMD_QNC_02_tt_ihp0p2_d6e9a179.gds.z01",
+        52428800,
+        "65d1d07ed20bb85715b5ea926ce6975ebfcd67e7"
+      ],
+      [
+        "FMD_QNC_02_tt_ihp0p2_d6e9a179.gds.z02",
+        52428800,
+        "fcfaf909ea4f30d514b081dcdf85319fbf022c15"
+      ],
+      [
+        "FMD_QNC_02_tt_ihp0p2_d6e9a179.gds.zip",
+        7000012,
+        "98d19509e135953fb8f724869f00624f99bce517"
+      ]
+    ],
+    "bytes": 681700150,
+    "source_bytes": 111857612,
+    "filename": "FMD_QNC_02_tt_ihp0p2_d6e9a179.gds",
+    "git_blob": "4544946c49eb4ce86335c7725aa54cf069b0b25e"
+  },
+  "fortalesa_chip_final": {
+    "repo": "TO_Sep2025",
+    "revision": "113f1ab0426024b343a74071b34aee6d12de2b3e",
+    "path": "FORTALESA/design_data/gds/fortalesa_chip_final.gds.zip",
+    "volumes": [
+      [
+        "fortalesa_chip_final.gds.zip",
+        76899365,
+        "c76dfc5ff16ac847ca6b6ef25ceb1788d613ed41"
+      ]
+    ],
+    "bytes": 577442142,
+    "source_bytes": 76899365,
+    "filename": "fortalesa_chip_final.gds",
+    "git_blob": "1ef499096431db3e4ffe3c8f97708d143019753f"
+  },
+  "ocdcpro_poc": {
+    "repo": "TO_Sep2025",
+    "revision": "113f1ab0426024b343a74071b34aee6d12de2b3e",
+    "path": "ocdcpro_poc/design_data/gds/FMD_QNC_ocdcpro_poc.gds.zip",
+    "volumes": [
+      [
+        "FMD_QNC_ocdcpro_poc.gds.zip",
+        19504004,
+        "39b5932248822d2e6443115428575cc673b6e16b"
+      ]
+    ],
+    "bytes": 133730326,
+    "source_bytes": 19504004,
+    "filename": "FMD_QNC_ocdcpro_poc.gds",
+    "git_blob": "9f807df1ebff432eed3b5b238c4048aba3b9f9eb"
+  }
+}

@@ -1,7 +1,8 @@
+use crate::Profile;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use rayon::prelude::*;
+use rustdrc_geom::SpatialIndex;
 use rustdrc_geom::{BBox, Error, Point, Region, ResourceLimits, Result, Shape};
 use rustdrc_rules::{Deck, Layer, Suite};
 use rustlayout_core::{Affine2D, LayerKey, LayoutError, LayoutUnits, Linear2D};
@@ -60,7 +61,7 @@ impl Placement {
         usize::from(self.cols) * usize::from(self.rows)
     }
 
-    fn at(self, col: u16, row: u16) -> Result<Transform> {
+    pub(crate) fn at(self, col: u16, row: u16) -> Result<Transform> {
         let offset = |a: i64, b: i64| -> Result<i64> {
             i64::try_from(i128::from(a) * i128::from(col) + i128::from(b) * i128::from(row))
                 .map_err(|_| Error::new("layout.array_range", "array offset exceeds DBU range"))
@@ -83,7 +84,7 @@ impl Placement {
         Ok(())
     }
 
-    fn bbox(self, child: BBox) -> Result<BBox> {
+    pub(crate) fn bbox(self, child: BBox) -> Result<BBox> {
         let mut bbox = self.pose.bbox(child)?;
         for (c, r) in [
             (0, self.rows - 1),
@@ -180,15 +181,19 @@ pub(crate) struct Master {
     pub(crate) bbox: Option<BBox>,
     pub(crate) shapes: usize,
     pub(crate) logical_shapes: usize,
+    pub(crate) instances: usize,
     pub(crate) vertices: usize,
+    pub(crate) child_index: Option<SpatialIndex>,
     pub(crate) local_bounds: Option<BBox>,
 }
 
 pub struct Layout {
+    pub profile: Profile,
     pub top_name: String,
     pub units: Units,
     pub chip_bbox: Option<BBox>,
     pub expanded_shapes: usize,
+    pub(crate) grid: std::sync::OnceLock<(i64, crate::tiles::Grid)>,
     pub(crate) top: CellId,
     pub(crate) masters: BTreeMap<CellId, Master>,
 }
@@ -200,6 +205,17 @@ impl Layout {
         suite: Suite,
         top: Option<&str>,
         limits: ResourceLimits,
+    ) -> Result<Self> {
+        Self::open_profiled(path, deck, suite, top, limits, Profile::default())
+    }
+
+    pub fn open_profiled(
+        path: &Path,
+        deck: &Deck,
+        suite: Suite,
+        top: Option<&str>,
+        limits: ResourceLimits,
+        profile: Profile,
     ) -> Result<Self> {
         let bytes = std::fs::metadata(path)
             .map_err(|err| Error::new("layout.io", err.to_string()))?
@@ -228,6 +244,7 @@ impl Layout {
             max_ram_mib: (limits.max_memory_bytes as u64 / (1024 * 1024)).max(1),
             ..rustlayout_core::ResourceLimits::standard()
         };
+        let parse = profile.stage("parse_ms");
         let parsed =
             rustlayout_gds::parse_gds_file(path, &parser_limits).map_err(|error| match error {
                 LayoutError::ResourceLimitExceeded {
@@ -252,7 +269,16 @@ impl Layout {
                 }
                 _ => Error::new("layout.parse", error.to_string()),
             })?;
-        Self::from_parsed(&parsed, deck, suite, top, limits)
+        drop(parse);
+        let _build = profile.stage("master_build_ms");
+        let mut layout = Self::from_parsed(&parsed, deck, suite, top, limits)?;
+        let root = &layout.masters[&layout.top];
+        profile.hierarchy(|h| {
+            h.total_instances = Some(root.instances);
+            h.active_shapes = Some(root.shapes);
+        });
+        layout.profile = profile.clone();
+        Ok(layout)
     }
 
     pub fn from_parsed(
@@ -292,11 +318,23 @@ impl Layout {
             &mut masters,
             &mut BTreeSet::new(),
         )?;
+        // Whole-chip density streams each mask, without any window lookup.
+        if suite != Suite::Density {
+            for r in masters
+                .values()
+                .flat_map(|m| m.layers.values())
+                .filter(|r| r.len() >= 256)
+            {
+                r.prepare_index();
+            }
+        }
         let root = &masters[&top];
         Ok(Self {
+            profile: Profile::default(),
             top_name: parsed.cells[top.index()].name.clone(),
             units: Units::new(parsed.units)?,
             chip_bbox: root.local_bounds,
+            grid: Default::default(),
             top,
             expanded_shapes: root.logical_shapes,
             masters,
@@ -304,99 +342,16 @@ impl Layout {
     }
 
     pub fn flatten(&self, limits: ResourceLimits) -> Result<MaskRegions> {
-        let root = &self.masters[&self.top];
-        limits.memory(
-            root.shapes
-                .saturating_mul(224)
-                .saturating_add(root.vertices.saturating_mul(32)),
-        )?;
-        let mut shapes: BTreeMap<LayerKey, Vec<Shape>> = BTreeMap::new();
-        for (&key, region) in &root.layers {
-            shapes.insert(key, region.shapes().to_vec());
-        }
-        if root.children.len() >= 64 {
-            let chunks: Result<Vec<BTreeMap<LayerKey, Vec<Shape>>>> = root
-                .children
-                .par_chunks(64)
-                .map(|chunk| {
-                    let mut local = BTreeMap::new();
-                    for &children in chunk {
-                        if self.masters[&children.cell].shapes == 0 {
-                            continue;
-                        }
-                        children
-                            .for_each(|child| self.visit_into(children.cell, child, &mut local))?;
-                    }
-                    Ok(local)
-                })
-                .collect();
-            for chunk in chunks? {
-                for (key, mut list) in chunk {
-                    shapes.entry(key).or_default().append(&mut list);
-                }
-            }
-        } else {
-            for &children in &root.children {
-                if self.masters[&children.cell].shapes == 0 {
-                    continue;
-                }
-                children.for_each(|child| self.visit_into(children.cell, child, &mut shapes))?;
-            }
-        }
-        Ok(shapes
-            .into_iter()
-            .map(|(key, shapes)| (key, Region::new(shapes)))
-            .collect())
-    }
-
-    fn visit_into(
-        &self,
-        cell: CellId,
-        pose: Transform,
-        out: &mut BTreeMap<LayerKey, Vec<Shape>>,
-    ) -> Result<()> {
-        let master = &self.masters[&cell];
-        for (&key, region) in &master.layers {
-            let dst = out.entry(key).or_default();
-            dst.reserve(region.shapes().len());
-            for shape in region.shapes() {
-                dst.push(shape.map(|p| pose.point(p))?);
-            }
-        }
-        for &children in &master.children {
-            if self.masters[&children.cell].shapes == 0 {
-                continue;
-            }
-            children.for_each(|child| self.visit_into(children.cell, pose.compose(child)?, out))?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn visit(
-        &self,
-        cell: CellId,
-        pose: Transform,
-        visit: &mut impl FnMut(LayerKey, Shape) -> Result<()>,
-    ) -> Result<()> {
-        let master = &self.masters[&cell];
-        for (&key, region) in &master.layers {
-            for shape in region.shapes() {
-                visit(key, shape.map(|p| pose.point(p))?)?;
-            }
-        }
-        for &children in &master.children {
-            if self.masters[&children.cell].shapes == 0 {
-                continue;
-            }
-            children.for_each(|child| self.visit(children.cell, pose.compose(child)?, visit))?;
-        }
-        Ok(())
+        let keys = self
+            .masters
+            .values()
+            .flat_map(|m| m.layers.keys().copied())
+            .collect();
+        self.extract(&keys, None, limits)
     }
 }
 
-fn active_masks(deck: &Deck, suite: Suite) -> Result<BTreeSet<LayerKey>> {
-    let mut keys = BTreeSet::new();
-    let mut visited = BTreeSet::new();
+pub fn active_masks(deck: &Deck, suite: Suite) -> Result<BTreeSet<LayerKey>> {
     let roots = deck
         .rules
         .iter()
@@ -407,7 +362,16 @@ fn active_masks(deck: &Deck, suite: Suite) -> Result<BTreeSet<LayerKey>> {
         .iter()
         .filter(|_| suite.selects(Suite::Antenna))
         .flat_map(|p| p.steps.iter().map(|step| step.layer.as_str()));
-    let mut pending: Vec<_> = roots.chain(process).collect();
+    source_keys(deck, roots.chain(process))
+}
+
+pub(crate) fn source_keys<'a>(
+    deck: &'a Deck,
+    roots: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<LayerKey>> {
+    let mut keys = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut pending: Vec<_> = roots.into_iter().collect();
     while let Some(name) = pending.pop() {
         if !visited.insert(name) {
             continue;
@@ -574,6 +538,9 @@ fn load_master(
         load_master(parsed, placement.cell, sources, limits, cache, visiting)?;
         let child = &cache[&placement.cell];
         let count = placement.count();
+        result.instances = result
+            .instances
+            .saturating_add(child.instances.saturating_add(1).saturating_mul(count));
         result.shapes = result
             .shapes
             .saturating_add(child.shapes.saturating_mul(count));
@@ -594,6 +561,20 @@ fn load_master(
         );
     }
     limits.shapes(result.shapes)?;
+    if result.children.len() >= 128 {
+        let boxes = result
+            .children
+            .iter()
+            .map(|&p| {
+                cache[&p.cell]
+                    .bbox
+                    .map(|b| p.bbox(b))
+                    .transpose()
+                    .map(|b| b.unwrap_or(BBox::new(0, 0, 0, 0)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        result.child_index = Some(SpatialIndex::new(boxes));
+    }
     visiting.remove(&id);
     cache.insert(id, result);
     Ok(())
@@ -657,6 +638,13 @@ fn exact_path(
         boxes.push(Shape::rectangle(
             BBox::from_points(a, b).expanded(dy.abs() * half, dx.abs() * half),
         )?);
+    }
+    // A single rectangle is already the canonical fill. Bent paths still
+    // need union before raw off-grid checks, including at the internal joins.
+    if boxes.len() == 1 {
+        limits.shapes(1)?;
+        limits.memory_for(1, 240)?;
+        return Ok(Region::new(boxes));
     }
     Region::new(boxes).normalized(limits)
 }

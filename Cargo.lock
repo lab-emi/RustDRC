@@ -521,6 +521,8 @@ dependencies = [
  "rusteda-compute",
  "rustlayout-core",
  "rustlayout-gds",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,21 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use num_rational::BigRational;
 use rayon::prelude::*;
 use rustdrc_geom::{
-    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, IndexedShape,
-    Point, Region, ResourceLimits, Result, SameNetMode, Shape, SpatialIndex,
-    check_density_with_device, check_enclosure, check_eol_enclosure, check_eol_spacing_with_run,
-    check_latchup, check_min_area, check_min_hole_area, check_min_spacing, check_min_width,
-    check_notch, check_off_grid, check_spacing_with_labels, check_two_layer_spacing_filtered,
-    check_wide_metal_spacing,
+    BBox, DensityWindow, DeviceChoice, DeviceDecision, DisjointSet, Error, Finding, PolygonIndex,
+    ResourceLimits, Result, SameNetMode, check_density_with_device, check_enclosure,
+    check_eol_enclosure, check_eol_spacing_with_run, check_latchup, check_min_area,
+    check_min_hole_area, check_min_spacing, check_min_width, check_notch, check_off_grid,
+    check_spacing_with_labels, check_two_layer_spacing_filtered, check_wide_metal_spacing,
 };
 use rustdrc_rules::{Check, Deck, Suite};
-use rustlayout_core::LayerKey;
-use rustlayout_gds::CellId;
 
-use crate::layout::Transform;
 use crate::{Layers, Layout, MaskRegions, Units};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -24,9 +19,8 @@ pub struct RuleFinding {
     pub finding: Finding,
 }
 
-/// Runs selected geometric rules in the calling Rayon pool. Density and tap
-/// coverage consume the complete chip domain. Main checks can certify isolated
-/// master placements and parallelize the remaining interaction components.
+/// Runs checks in the calling Rayon pool. Main uses clipped windows with
+/// whole-shell reconciliation. Tap coverage streams the contact mask.
 pub fn local_checks(
     layout: &Layout,
     deck: &Deck,
@@ -62,63 +56,58 @@ pub fn local_checks_with_device(
     if tile_dbu <= 0 {
         return Err(Error::new("engine.tile_size", "tile size must be positive"));
     }
-    let rules = |include: Suite| {
-        deck.rules
-            .iter()
-            .any(|r| r.suite == include && suite.selects(include))
-    };
-    let main = rules(Suite::Main);
-    let global = rules(Suite::Density) || rules(Suite::Latchup);
+    let limits = limits.after_reserving(layout.resident_bytes())?;
+    if !flat
+        && suite == Suite::Density
+        && matches!(device, DeviceChoice::Auto | DeviceChoice::Cpu)
+        && let Some(mut found) = crate::density::evaluate(layout, deck, limits)?
+    {
+        canonical(&mut found, limits)?;
+        let decision = rusteda_compute::device::select_device(
+            device,
+            &rusteda_compute::device::WorkloadProfile::serial_or_io(rayon::current_num_threads()),
+        )
+        .map_err(|e| Error::new("compute.device", e.to_string()))?;
+        return Ok((found, Some(decision)));
+    }
     let mut findings = Vec::new();
     let mut decision = None;
-    if flat && (main || global) {
-        let masks = layout.flatten(limits)?;
-        let (found, dec) = evaluate(
-            deck,
-            &masks,
-            layout.units,
-            suite,
-            layout.chip_bbox,
-            limits,
-            device,
-        )?;
-        findings = found;
-        decision = dec;
-    } else {
-        if main {
-            findings = Hierarchy {
-                layout,
-                deck,
-                halo: layout.units.dbu(deck.max_rule_halo_nm(Suite::Main)?)?,
-                grid: layout.units.dbu(deck.grid_nm)?,
-                tile_dbu,
-                limits,
-            }
-            .run()?;
+    for sub in [Suite::Main, Suite::Latchup, Suite::Density] {
+        if !suite.selects(sub) || !deck.rules.iter().any(|r| r.suite == sub) {
+            continue;
         }
-        if global {
-            let masks = layout.flatten(limits)?;
-            for target in [Suite::Density, Suite::Latchup]
-                .into_iter()
-                .filter(|s| rules(*s))
-            {
-                let (found, dec) = evaluate(
-                    deck,
-                    &masks,
-                    layout.units,
-                    target,
-                    layout.chip_bbox,
-                    limits,
-                    device,
+        let (found, dec) = if !flat && sub == Suite::Main {
+            (
+                crate::tiles::main_checks(layout, deck, tile_dbu, limits)?,
+                None,
+            )
+        } else if !flat && sub == Suite::Latchup {
+            (
+                crate::tiles::latchup(layout, deck, tile_dbu, limits, &[], &mut BTreeMap::new())?,
+                None,
+            )
+        } else {
+            let masks = layout.extract(&crate::active_masks(deck, sub)?, None, limits)?;
+            let scratch = limits.after_reserving(masks.values().map(|r| r.bytes()).sum())?;
+            if sub == Suite::Main {
+                // A flat pass admits every normalization workspace concurrently.
+                // Reserve its input shape buffers and indexes before dispatch.
+                scratch.memory(
+                    masks
+                        .values()
+                        .map(|r| {
+                            r.len()
+                                .saturating_mul(if r.all_rectangles() { 96 } else { 240 })
+                        })
+                        .sum(),
                 )?;
-                if let Some(d) = dec
-                    && (decision.is_none() || d.uses_gpu())
-                {
-                    decision = Some(d);
-                }
-                extend_findings(&mut findings, found, limits)?;
             }
+            evaluate(deck, &masks, layout, sub, layout.chip_bbox, scratch, device)?
+        };
+        if dec.is_some() {
+            decision = dec;
         }
+        extend_findings(&mut findings, found, limits)?;
     }
     canonical(&mut findings, limits)?;
     Ok((findings, decision))
@@ -130,7 +119,7 @@ fn canonical(items: &mut Vec<RuleFinding>, limits: ResourceLimits) -> Result<()>
     limits.violations(items.len())
 }
 
-fn extend_findings(
+pub(crate) fn extend_findings(
     out: &mut Vec<RuleFinding>,
     mut results: Vec<RuleFinding>,
     limits: ResourceLimits,
@@ -140,285 +129,6 @@ fn extend_findings(
     limits.memory_for(count, 512)?;
     out.append(&mut results);
     Ok(())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CacheKey {
-    cell: CellId,
-    matrix: [i64; 4],
-    phase: Point,
-}
-
-#[derive(Clone, Copy)]
-struct Instance {
-    cell: CellId,
-    pose: Transform,
-    bbox: BBox,
-}
-
-struct Hierarchy<'a> {
-    layout: &'a Layout,
-    deck: &'a Deck,
-    halo: i64,
-    grid: i64,
-    tile_dbu: i64,
-    limits: ResourceLimits,
-}
-
-impl Hierarchy<'_> {
-    fn run(&self) -> Result<Vec<RuleFinding>> {
-        let top = &self.layout.masters[&self.layout.top];
-        if let Some(bbox) = top.bbox {
-            self.check_tile_count(bbox)?;
-        }
-        self.interior(self.layout.top, Transform::IDENTITY, &mut BTreeMap::new())
-    }
-
-    fn check_tile_count(&self, bbox: BBox) -> Result<()> {
-        let count =
-            |span| (i128::from(span) + i128::from(self.tile_dbu) - 1) / i128::from(self.tile_dbu);
-        let count = count(bbox.width()) * count(bbox.height());
-        self.limits
-            .tiles(usize::try_from(count).unwrap_or(usize::MAX))
-    }
-
-    fn interior(
-        &self,
-        cell: CellId,
-        pose: Transform,
-        cache: &mut BTreeMap<CacheKey, Vec<RuleFinding>>,
-    ) -> Result<Vec<RuleFinding>> {
-        let master = &self.layout.masters[&cell];
-        let mut instances = Vec::new();
-        let mut artwork = Vec::new();
-        for (&key, region) in &master.layers {
-            for shape in region.shapes() {
-                artwork.push((key, shape.map(|p| pose.point(p))?));
-            }
-        }
-        for &children in &master.children {
-            if let Some(bbox) = self.layout.masters[&children.cell].bbox {
-                children.for_each(|child| {
-                    let child = pose.compose(child)?;
-                    self.limits.memory_for(instances.len() + 1, 224)?;
-                    instances.push(Instance {
-                        cell: children.cell,
-                        pose: child,
-                        bbox: child.bbox(bbox)?,
-                    });
-                    Ok(())
-                })?;
-            }
-        }
-        let index = SpatialIndex::new(instances.iter().map(|instance| instance.bbox));
-        let top_index = SpatialIndex::new(artwork.iter().map(|(_, shape)| shape.bbox()));
-        let mut findings = Vec::new();
-        let mut residual = Vec::new();
-        for (i, instance) in instances.into_iter().enumerate() {
-            let halo = instance.bbox.expanded(self.halo, self.halo);
-            let touching = index.any(halo, |j| i != j) || top_index.any(halo, |_| true);
-            if touching {
-                self.layout
-                    .visit(instance.cell, instance.pose, &mut |key, shape| {
-                        self.limits
-                            .memory_for(artwork.len() + residual.len() + 1, 224)?;
-                        residual.push((key, shape));
-                        Ok(())
-                    })?;
-                continue;
-            }
-            let phase = Point::new(
-                instance.pose.offset.x.rem_euclid(self.grid),
-                instance.pose.offset.y.rem_euclid(self.grid),
-            );
-            let key = CacheKey {
-                cell: instance.cell,
-                matrix: instance.pose.matrix,
-                phase,
-            };
-            if !cache.contains_key(&key) {
-                let cached = self.interior(
-                    instance.cell,
-                    Transform {
-                        offset: phase,
-                        ..instance.pose
-                    },
-                    cache,
-                )?;
-                cache.insert(key, cached);
-            }
-            let dx = instance.pose.offset.x - phase.x;
-            let dy = instance.pose.offset.y - phase.y;
-            let template = &cache[&key];
-            self.limits
-                .violations(findings.len().saturating_add(template.len()))?;
-            self.limits
-                .memory_for(findings.len().saturating_add(template.len()), 512)?;
-            for found in template {
-                let mut found = found.clone();
-                found.finding.bbox_dbu = found.finding.bbox_dbu.translated(dx, dy)?;
-                for edge in &mut found.finding.edges_dbu {
-                    *edge = edge.translated(dx, dy)?;
-                }
-                findings.push(found);
-            }
-        }
-        drop(index);
-        drop(top_index);
-        artwork.append(&mut residual);
-        extend_findings(&mut findings, self.tiles(artwork)?, self.limits)?;
-        canonical(&mut findings, self.limits)?;
-        Ok(findings)
-    }
-
-    fn tiles(&self, artwork: Vec<(LayerKey, Shape)>) -> Result<Vec<RuleFinding>> {
-        if artwork.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.limits.memory_for(artwork.len(), 224)?;
-        // A shape claims every tile touched by its half-halo. If a pair
-        // can interact, its claimed tile ranges intersect. Union tile
-        // ownership before dispatch so complete polygons are never clipped.
-        let overlap = (self.halo + 1) / 2;
-        let bounds = artwork
-            .iter()
-            .map(|(_, s)| s.bbox())
-            .reduce(BBox::union)
-            .ok_or_else(|| Error::new("engine.tiles", "no tile origin"))?
-            .expanded(overlap, overlap);
-        let x_tile = |x| (x - bounds.min.x) / self.tile_dbu;
-        let y_tile = |y| (y - bounds.min.y) / self.tile_dbu;
-        let nx = 1 + x_tile(bounds.max.x);
-        let ny = 1 + y_tile(bounds.max.y);
-        let grid_len = usize::try_from(i128::from(nx) * i128::from(ny)).unwrap_or(usize::MAX);
-        self.limits.tiles(grid_len)?;
-        self.limits.memory_for(grid_len, 32)?;
-        let tile = |x, y| (y * nx + x) as usize;
-        let tile_weight =
-            |shape: &Shape| 192usize.saturating_add(shape.vertex_count().saturating_mul(16));
-        let occupied = artwork.iter().fold(0usize, |sum, (_, shape)| {
-            sum.saturating_add(tile_weight(shape))
-        });
-        let scratch = self
-            .limits
-            .after_reserving(occupied.saturating_add(grid_len.saturating_mul(32)))?;
-        let mut tiles = DisjointSet::new(grid_len);
-        let mut owned = Vec::with_capacity(artwork.len());
-        let mut claims = 0usize;
-        for (_, shape) in &artwork {
-            let footprint = shape.bbox().expanded(overlap, overlap);
-            let (x0, y0) = (x_tile(footprint.min.x), y_tile(footprint.min.y));
-            let (x1, y1) = (x_tile(footprint.max.x), y_tile(footprint.max.y));
-            let owner = tile(x0, y0);
-            claims = claims.saturating_add(((x1 - x0 + 1) * (y1 - y0 + 1)) as usize);
-            self.limits.memory_for(claims.div_ceil(16), 1)?;
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    tiles.union(owner, tile(x, y));
-                }
-            }
-            owned.push(owner);
-        }
-        let mut ordered: Vec<_> = artwork
-            .into_iter()
-            .zip(owned)
-            .map(|(shape, owner)| {
-                let id = tiles.root(owner) as u64;
-                let (x, y) = (id % nx as u64, id / nx as u64);
-                ((hilbert(x, y), x, y), shape)
-            })
-            .collect();
-        ordered.sort_unstable_by_key(|(tile, _)| *tile);
-        let tile_count = ordered.chunk_by(|a, b| a.0 == b.0).count();
-        self.limits.tiles(tile_count)?;
-        if tile_count == 1 {
-            // Single merged tile (e.g. full-chip power rails): move shapes directly
-            // into `masks` without cloning all polygons or double-charging memory.
-            let mut grouped: BTreeMap<LayerKey, Vec<Shape>> = BTreeMap::new();
-            for (_, (key, shape)) in ordered {
-                grouped.entry(key).or_default().push(shape);
-            }
-            let masks: MaskRegions = grouped
-                .into_iter()
-                .map(|(k, shapes)| (k, Region::new(shapes)))
-                .collect();
-            let (mut findings, _) = evaluate(
-                self.deck,
-                &masks,
-                self.layout.units,
-                Suite::Main,
-                None,
-                self.limits,
-                DeviceChoice::Cpu,
-            )?;
-            canonical(&mut findings, self.limits)?;
-            return Ok(findings);
-        }
-        let tiles: Vec<_> = ordered.chunk_by(|a, b| a.0 == b.0).collect();
-        let count = AtomicUsize::new(0);
-        let results: Vec<_> = tiles
-            .into_par_iter()
-            .map(|tile| {
-                let mut masks = BTreeMap::new();
-                for (_, (key, shape)) in tile {
-                    masks
-                        .entry(*key)
-                        .or_insert_with(Vec::new)
-                        .push(shape.clone());
-                }
-                let masks = masks
-                    .into_iter()
-                    .map(|(k, shapes)| (k, Region::new(shapes)))
-                    .collect();
-                let footprint: usize = tile.iter().map(|(_, (_, shape))| tile_weight(shape)).sum();
-                let memory = (scratch.max_memory_bytes as u128 * footprint as u128
-                    / occupied as u128) as usize;
-                let task_limits = ResourceLimits {
-                    max_memory_bytes: memory,
-                    ..self.limits
-                };
-                let (mut findings, _) = evaluate(
-                    self.deck,
-                    &masks,
-                    self.layout.units,
-                    Suite::Main,
-                    None,
-                    task_limits,
-                    DeviceChoice::Cpu,
-                )?;
-                canonical(&mut findings, self.limits)?;
-                let n = count.fetch_add(findings.len(), Ordering::Relaxed) + findings.len();
-                if n > self.limits.max_violations {
-                    self.limits
-                        .violations(self.limits.max_violations.saturating_add(1))?;
-                }
-                self.limits.memory_for(n, 512)?;
-                Ok(findings)
-            })
-            .collect::<Result<_>>()?;
-        Ok(results.into_iter().flatten().collect())
-    }
-}
-
-// Encode both axes without a signed cast or a fixed 32-bit chip-coordinate assumption.
-fn hilbert(x: u64, y: u64) -> u128 {
-    const BITS: u32 = 46; // Geometry coordinates are bounded to ±2^44 DBU.
-    let mask = (1u64 << BITS) - 1;
-    let (mut x, mut y) = (x, y);
-    let mut value = 0u128;
-    for bit in (0..BITS).rev() {
-        let rx = (x >> bit) & 1;
-        let ry = (y >> bit) & 1;
-        value = (value << 2) | u128::from((3 * rx) ^ ry);
-        if ry == 0 {
-            if rx == 1 {
-                x ^= mask;
-                y ^= mask;
-            }
-            std::mem::swap(&mut x, &mut y);
-        }
-    }
-    value
 }
 
 /// Collect all layer names that need to be normalized/derived before calling
@@ -489,7 +199,7 @@ pub fn evaluate_with_layers(
 ) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
     let needed = suite_needed_layers(deck, suite);
     if !needed.is_empty() {
-        layers.precompute_parallel(&needed)?;
+        layers.precompute_outputs(&needed)?;
     }
     evaluate_with_precomputed_layers(deck, layers, units, suite, bbox, limits, device)
 }
@@ -505,18 +215,83 @@ pub fn evaluate_with_precomputed_layers(
     limits: ResourceLimits,
     device: DeviceChoice,
 ) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
-    let selected: Vec<(usize, &rustdrc_rules::Rule)> = deck
+    let selected: Vec<_> = deck
         .rules
         .iter()
         .enumerate()
         .filter(|(_, r)| suite.selects(r.suite))
+        .map(|(i, _)| i)
         .collect();
+    selected_checks(layers_ref, units, &selected, suite, bbox, limits, device)
+}
+
+pub(crate) fn selected_checks(
+    layers_ref: &Layers<'_>,
+    units: Units,
+    indices: &[usize],
+    suite: Suite,
+    bbox: Option<BBox>,
+    limits: ResourceLimits,
+    device: DeviceChoice,
+) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
+    let deck = layers_ref.deck;
+
+    let selected: Vec<_> = indices.iter().map(|&i| (i, &deck.rules[i])).collect();
     if selected.is_empty() {
         return Ok((Vec::new(), None));
     }
+    let _timer = layers_ref.profile.stage(match suite {
+        Suite::Density => "density_ms",
+        Suite::Latchup => "latchup_ms",
+        Suite::Main => "main_eval_ms",
+        Suite::All => "combined_eval_ms",
+        Suite::Antenna => "antenna_ms",
+    });
+    // Admit the aggregate cache before dispatching independent rules.
+    // Large shared trees benefit from parallel construction outside OnceLock.
+    let limits = if suite == Suite::Main {
+        let mut wanted = BTreeMap::<&str, (bool, bool)>::new();
+        for &(_, rule) in &selected {
+            match &rule.check {
+                Check::MinWidth { layer, .. } | Check::Notch { layer, .. } => {
+                    wanted.entry(layer).or_default().1 = true
+                }
+                Check::MinSpacing { layer, .. }
+                | Check::SameNetSpacing { layer, .. }
+                | Check::Enclosure { outer: layer, .. } => {
+                    wanted.insert(layer, (true, true));
+                }
+                Check::TwoLayerSpacing { a, b, .. } => {
+                    wanted.entry(a).or_default().1 = true;
+                    wanted.insert(b, (true, true));
+                }
+                Check::EolEnclosure { inner, .. } => wanted.entry(inner).or_default().0 = true,
+                _ => {}
+            }
+        }
+        let scratch = limits.after_reserving(layers_ref.retained_bytes())?;
+        let mut extra = 0usize;
+        for (name, (spatial, edges)) in wanted {
+            let r = layers_ref.cached(name)?;
+            extra = extra.saturating_add(r.index_reserve(spatial, edges));
+            scratch.memory(extra)?;
+            if r.len() >= 32768 {
+                if spatial {
+                    r.prepare_index();
+                }
+                if edges {
+                    PolygonIndex::prepare(&r);
+                }
+            }
+        }
+        scratch.after_reserving(extra)?
+    } else {
+        limits
+    };
     let eval_rule = |index: usize,
                      rule: &rustdrc_rules::Rule|
      -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
+        let start = layers_ref.profile.start();
         let dbu = |nm| units.dbu(nm);
         let area = |nm2: i64| {
             BigRational::new(
@@ -707,6 +482,7 @@ pub fn evaluate_with_precomputed_layers(
             .collect();
         found.sort_unstable();
         found.dedup();
+        layers_ref.profile.rule(rule, start);
         Ok((found, local_decision))
     };
 
@@ -734,13 +510,14 @@ pub fn evaluate_with_precomputed_layers(
 fn evaluate(
     deck: &Deck,
     masks: &MaskRegions,
-    units: Units,
+    layout: &Layout,
     suite: Suite,
     bbox: Option<BBox>,
     limits: ResourceLimits,
     device: DeviceChoice,
 ) -> Result<(Vec<RuleFinding>, Option<DeviceDecision>)> {
-    let mut layers = Layers::new(deck, masks, units, limits);
+    let units = layout.units;
+    let mut layers = Layers::new(deck, masks, units, limits).with_profile(&layout.profile);
     evaluate_with_layers(deck, &mut layers, units, suite, bbox, limits, device)
 }
 
@@ -761,7 +538,7 @@ fn net_labels_readonly(
     for name in names {
         let region = layers.cached(name)?;
         masks.insert(name, (region.clone(), total));
-        total += region.shapes().len();
+        total += region.len();
     }
     limits.memory_for(total, 224)?;
     let mut dsu = DisjointSet::new(total);
@@ -773,32 +550,17 @@ fn net_labels_readonly(
     for [a, b] in connections {
         let (a, ia) = &masks[a.as_str()];
         let (b, ib) = &masks[b.as_str()];
-        let index = SpatialIndex::new(b.shapes().iter().map(Shape::bbox));
-        let a_idx: Vec<IndexedShape<'_>> = a.shapes().par_iter().map(IndexedShape::new).collect();
-        let b_idx: Vec<IndexedShape<'_>> = b.shapes().par_iter().map(IndexedShape::new).collect();
-        let pairs: Result<Vec<Vec<(usize, usize)>>> = a
-            .shapes()
-            .par_iter()
-            .enumerate()
-            .map(|(i, shape)| {
-                let mut local = Vec::new();
-                index.visit(shape.bbox(), |j| {
-                    if a_idx[i].touches(&b_idx[j]) {
-                        local.push((i + ia, j + ib));
-                    }
-                    Ok(())
-                })?;
-                Ok(local)
-            })
-            .collect();
-        for batch in pairs? {
-            for (u, v) in batch {
-                dsu.union(u, v);
-            }
+        let index = b.index();
+        let (ai, bi) = (PolygonIndex::new(a), PolygonIndex::new(b));
+        for i in 0..a.len() {
+            index.visit(a.bounds(i), |j| {
+                if ai.touches(i, &bi, j, false) {
+                    dsu.union(i + ia, j + ib);
+                }
+                Ok(())
+            })?;
         }
     }
     let (region, offset) = &masks[output];
-    Ok((0..region.shapes().len())
-        .map(|i| dsu.root(i + offset))
-        .collect())
+    Ok((0..region.len()).map(|i| dsu.root(i + offset)).collect())
 }

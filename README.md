@@ -15,24 +15,24 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/rustdrc-banner.svg">
-  <img src="docs/assets/rustdrc-banner.gif" alt="RustDRC pipeline: GDSII and OASIS layouts with strict PDK rule decks feed hierarchical master caching, Hilbert halo-tiled scanline booleans, and process-order antenna checking to emit deterministic JSON, KLayout RDB, and RustLayout overlays" width="1200">
+  <img src="docs/assets/rustdrc-banner.gif" alt="RustDRC pipeline: GDSII and OASIS layouts with strict PDK rule decks feed indexed layout masters, clipped halo tiles, and process-order antenna checking to emit deterministic JSON, KLayout RDB, and RustLayout overlays" width="1200">
 </picture>
 
 ## Why RustDRC?
 
 Legacy open-source physical verification relies on heavy C++/Ruby/Tcl stacks (**KLayout DRC** and **Magic DRC**) that often dominate over **50% of end-to-end RTL-to-GDS turnaround time** once synthesis and routing are accelerated (Amdahl's Law). **RustDRC** is a clean-room, **100% pure-Rust** replacement and fast native companion for KLayout and Magic DRC across **IHP SG13G2**, **SKY130A**, and **GF180MCU D**:
 
-- **33.4×–53.4× Faster Same-GDS Full-Chip Signoff DRC with Single-Parse Suite Fusion (`--suite-out`, `100% CPU / 0% GPU`)**: Evaluates `main` + `antenna` + `latchup` in a single GDSII parse &amp; geometry build (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) with Rayon-parallel antenna &amp; scanline passes — checking full routed multi-design chips (`sha256_core`, `picorv32_top`, `aes_core`) in **`2.31–6.01 s`** on IHP SG13G2 (vs **`102.6–200.7 s`** in KLayout 0.30.13 `run_mode=deep`, `no_recommended=true`, 12 threads on the exact same GDS = **`33.4×–44.5×` faster**, or `27.6×–38.4×` vs OSS GDS `88.7–190.5 s`, `0/0` confirmed) and **`1.53 s`** on SKY130A `sha256_core` (vs **`81.8 s`** in Magic 8.3.703 `-rcfile sky130A.magicrc` `drc(full)` + ant + ext on the exact same GDS = **`53.4×` faster**, or `66.7×` vs OSS GDS `102.1 s`, `0/0` confirmed). All full-chip geometric DRC, antenna, and latch-up runs execute **100% on CPU (`0% GPU`)**.
+- **33.4×–53.4× Faster Same-GDS Full-Chip Signoff DRC with Single-Parse Suite Fusion (`--suite-out`, `100% CPU / 0% GPU`)**: Evaluates `main` + `antenna` + `latchup` from one set of parsed GDSII masters (`--suite-out main=... --suite-out antenna=... --suite-out latchup=...`) with Rayon-parallel antenna &amp; scanline passes — checking full routed multi-design chips (`sha256_core`, `picorv32_top`, `aes_core`) in **`2.31–6.01 s`** on IHP SG13G2 (vs **`102.6–200.7 s`** in KLayout 0.30.13 `run_mode=deep`, `no_recommended=true`, 12 threads on the exact same GDS = **`33.4×–44.5×` faster**, or `27.6×–38.4×` vs OSS GDS `88.7–190.5 s`, `0/0` confirmed) and **`1.53 s`** on SKY130A `sha256_core` (vs **`81.8 s`** in Magic 8.3.703 `-rcfile sky130A.magicrc` `drc(full)` + ant + ext on the exact same GDS = **`53.4×` faster**, or `66.7×` vs OSS GDS `102.1 s`, `0/0` confirmed). All full-chip geometric DRC, antenna, and latch-up runs execute **100% on CPU (`0% GPU`)**.
 - **Zero False Negatives Across 3 Open PDKs**: Catches **108 / 108** planted geometric DRC mutants (`36` IHP SG13G2 + `36` SKY130A + `36` GF180MCU D) and **`0` missed violations** against **KLayout 0.30.13** and **Magic 8.3.703** on both geometric and process-order antenna rules.
 - **58×–132× Faster Process-Order Antenna Checking on Inverter-Antenna Oracles**: Checks GDSII antenna ratios (partial/cumulative metal area, sidewall area, cut area, diode threshold/linear/piecewise-linear models) in **5.6–16.1 ms** vs **721–928 ms** in KLayout/Magic on the 3-PDK `ANT_TOP` fixtures, with **`0` missed violations**.
-- **Hierarchical Master Caching + Hilbert Halo Tiling**: Caches isolated cell masters by orientation and manufacturing-grid phase, then dispatches remaining interacting geometry across overlapping halo tiles in Hilbert order — checking a **1,000,000-shape hierarchy in `122.7 ms` (`23.5 MiB` RSS)** and a real **503,330-shape IHP SRAM in `0.396 s` (`246.5 MiB` RSS)**.
+- **Clipped halo tiles** use master bounds and array pitches to visit only placements that intersect each window. Exact boundary reconstruction preserves full marker bounds for features spanning many tiles. Process-order antenna checks retain only the conductor layers still needed by later steps.
 - **Bit-Exact Determinism, Unified CLI & `--device auto`**: Identical SHA-256 JSON (`rusteda.v1`), KLayout marker database (`.lyrdb`), and `rustlayout.overlay.v1` outputs across `1 / 2 / 4 / 8` threads, `--flat` reference mode, and Apple Metal exact-`u64` sliding-window density evaluation (with `i128` overflow guard). Exposes unified global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with guaranteed CPU fallback when no GPU is present), `--threads 0` (all logical CPUs), `--format <text|json>`, `--layout` alias for `--gds`, and case-insensitive PDK aliases (`ihp-sg13g2`/`sg13g2`/`ihp`, `sky130A`/`sky130`, `gf180mcuD`/`gf180`).
 
 ---
 
 ## Verified Benchmarks & Oracle Parity
 
-All numbers come from live same-host Apple M6 (12 cores, 32 GiB UMA, macOS 27.3 arm64, 2026-12-22) black-box cross-checks against **KLayout 0.30.13** (`run_mode=deep`, `no_recommended=true`, 12 threads) and **Magic 8.3.703** (receipt in [RustEDA Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)). Geometric DRC, antenna, and latch-up run **100% CPU (`0% GPU`)**; sliding-window metal density supports Apple Metal exact-`u64` acceleration:
+These historical measurements precede the clipped halo implementation. They come from same-host Apple M6 (12 cores, 32 GiB UMA, macOS 27.3 arm64, 2026-12-22) black-box cross-checks against **KLayout 0.30.13** (`run_mode=deep`, `no_recommended=true`, 12 threads) and **Magic 8.3.703** (receipt in [RustEDA Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/multi-design/)). Geometric DRC, antenna, and latch-up run **100% CPU (`0% GPU`)**; sliding-window metal density supports Apple Metal exact-`u64` acceleration:
 
 | Benchmark / Verification Gate | Compute / GPU | RustDRC | External Oracle (`KLayout 0.30.13` / `Magic 8.3.703`) | Result / Delta |
 | --- | --- | ---: | ---: | --- |
@@ -58,7 +58,7 @@ All numbers come from live same-host Apple M6 (12 cores, 32 GiB UMA, macOS 27.3 
 | --- | --- |
 | [`rustdrc-geom`](crates/rustdrc-geom) | Rectangle scanline booleans, general polygon arrangements, rectangular Minkowski sizing, connected components, holes, spacing, enclosure, density & in-well Chebyshev tap coverage. |
 | [`rustdrc-rules`](crates/rustdrc-rules) | Strict `rustdrc.deck.v1` schema, KLayout `.drc` & Magic `.tech` deck importers with diagnostics, and embedded PDK decks ([`fixtures/pdk`](fixtures/pdk)). |
-| [`rustdrc-hier`](crates/rustdrc-hier) | GDSII/OASIS ingestion via `RustLayout`, orientation/grid-phase master caching, Hilbert-ordered overlapping halo tiling, and chip-extent density/latch-up evaluation. |
+| [`rustdrc-hier`](crates/rustdrc-hier) | GDSII/OASIS ingestion via `RustLayout`, indexed master traversal, clipped halo tiles, boundary reconciliation, density sweeps and streamed tap selection. |
 | [`rustdrc-antenna`](crates/rustdrc-antenna) | Process-order layer activation with incremental Union-Find connectivity, top/sidewall/cut area ratios, and threshold/linear/piecewise-linear diode rules. |
 | [`rustdrc-cli`](crates/rustdrc-cli) | Unified `rustdrc` binary (`check`, `import-deck`), `rusteda.v1` JSON reports, KLayout `.lyrdb` marker export, and `rustlayout.overlay.v1` overlays. |
 
@@ -97,6 +97,22 @@ rustdrc import-deck --magic-tech process.tech --out deck.json
 Supported PDKs (case-insensitive aliases): `ihp-sg13g2` (`sg13g2`, `ihp`), `sky130A` (`sky130`), `gf180mcuD` (`gf180`). Supported suites: `main`, `antenna`, `density`, `latchup`, `all`. Global options: `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, `$RUSTEDA_DEVICE`), `--threads <N>` (default `0` = all logical CPUs), `--format <text|json>`, `-q`/`--quiet`, `-v`/`--verbose`. Exit codes: `0` (clean), `1` (violations), `2` (invalid or unverified input with diagnostic code and `null` violation total).
 
 ---
+
+## Full-chip measurements
+
+Use `--full-chip` only with trusted layouts on a large-memory host. It opts into a 2 GiB input cap, 250 million expanded shapes and a 24 GiB work budget. Individual `--max-*` settings take precedence. The input reader also reserves a factor of five against the memory budget. Work estimates are conservative checks on individual operations. They do not measure or bound process RSS. A resource diagnostic means the result is unverified and has no violation total.
+
+```sh
+rustdrc check --layout chip.gds --pdk ihp --suite all --full-chip --timing --json
+```
+
+With `--timing`, JSON includes `wall_ms` and a `timing` object. Stage durations are elapsed milliseconds. Nested and concurrent stages overlap. A null stage never started. Report timing includes marker generation and file writes up to final stdout serialization. The hierarchy profile reports `grid_tiles`, the distinct nonempty core count (`tile_count`) and the largest number of shapes in a single extraction (`max_tile_shapes`). The mode is `clipped_halo` for a multi-core grid, `single_tile` for a single window and null for untiled work. Multiple layers or suites can revisit a core. The 15 slowest rules and 10 slowest derived layers use summed elapsed time across calls. Off-grid rules share one traversal.
+
+A multi-suite run reuses parsed masters and releases each suite’s working geometry before starting the next suite. For CPU and auto density on direct masks and unions, a band sweep integrates exact covered area using half-DBU rows for 45° edges. The profile counts shapes emitted to the sweep and charges its integration to the layer. The threshold comparisons are timed separately. Explicit GPU requests and `--flat` use the general evaluator. Unsupported geometry produces a diagnostic. No rounding of Boolean vertices or transforms is enabled by the preset.
+
+For 45° well and tap boundaries, latch-up checks can certify an exact result using two bounds. Removing boxes along the diagonal edges restricts possible paths and adding the same boxes enlarges them. If all devices remain reachable in the smaller region, or the two nested uncovered sets have identical exact area, the result is proven. When that proof fails, the checker returns `geometry.not_manhattan` and an unverified status. This policy does not enable snapping or alter the DBU grid.
+
+Run [the macOS IHP benchmark driver](benchmarks/bench_ihp_tapeouts.py) with `--help` for the pinned layout catalog, build commands, baseline, calibration and measurement phases. Keep the layouts, split ZIP volumes and reports outside the source tree. The driver records the requested device, actual device, binary digest, peak RSS and per-run diagnostics. Pass `--max-memory-bytes N` to override the work budget for a selected subset when a larger estimate fits the host. Its optional PDK audit counts distinct possible report identifiers. Conditional checks and shared identifiers prevent treating these counts as a semantic coverage percentage.
 
 ## Verification
 

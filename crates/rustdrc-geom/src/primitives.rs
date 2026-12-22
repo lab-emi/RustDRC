@@ -240,10 +240,20 @@ pub(crate) fn corner(a: Point, b: Point, c: Point) -> Corner {
 pub struct Shape {
     bbox: BBox,
     // Rectangles need no allocation. Polygon shells are CCW and holes CW.
-    rings: Option<Arc<[Vec<Point>]>>,
+    rings: Option<Arc<[Box<[Point]>]>>,
 }
 
 impl Shape {
+    pub(crate) fn from_valid_rect(bbox: BBox) -> Self {
+        Self { bbox, rings: None }
+    }
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.rings.as_ref().map_or(0, |rings| {
+            2 * size_of::<usize>()
+                + size_of_val(rings.as_ref())
+                + self.vertex_count() * size_of::<Point>()
+        })
+    }
     pub fn rectangle(bbox: BBox) -> Result<Self> {
         bbox.min.checked()?;
         bbox.max.checked()?;
@@ -274,7 +284,7 @@ impl Shape {
         rings[1..].sort_unstable();
         Ok(Self {
             bbox,
-            rings: Some(rings.into()),
+            rings: Some(rings.into_iter().map(Vec::into_boxed_slice).collect()),
         })
     }
 
@@ -287,7 +297,7 @@ impl Shape {
     pub fn vertex_count(&self) -> usize {
         self.rings
             .as_ref()
-            .map_or(4, |rings| rings.iter().map(Vec::len).sum())
+            .map_or(4, |rings| rings.iter().map(|r| r.len()).sum())
     }
 
     pub fn visit_rings(&self, mut visit: impl FnMut(&[Point])) {
@@ -338,7 +348,7 @@ impl Shape {
     pub fn holes(&self) -> impl Iterator<Item = &[Point]> {
         self.rings
             .iter()
-            .flat_map(|rings| rings.iter().skip(1).map(Vec::as_slice))
+            .flat_map(|rings| rings.iter().skip(1).map(AsRef::as_ref))
     }
 
     pub fn map(&self, mut transform: impl FnMut(Point) -> Result<Point>) -> Result<Self> {

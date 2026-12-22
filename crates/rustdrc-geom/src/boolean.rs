@@ -1,3 +1,4 @@
+use crate::Region;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,7 +21,7 @@ pub enum Boolean {
 }
 
 impl Boolean {
-    fn apply(self, a: bool, b: bool) -> bool {
+    pub(crate) fn apply(self, a: bool, b: bool) -> bool {
         match self {
             Self::Or => a || b,
             Self::And => a && b,
@@ -28,14 +29,6 @@ impl Boolean {
             Self::Xor => a != b,
         }
     }
-}
-
-/// A collection of shapes. Boolean operations return canonical disjoint
-/// interiors. Connected shells can meet at a single DBU vertex.
-#[derive(Clone, Debug, Default)]
-pub struct Region {
-    shapes: Vec<Shape>,
-    normalized: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -48,34 +41,16 @@ pub struct Component {
 }
 
 impl Region {
-    pub fn new(shapes: Vec<Shape>) -> Self {
-        Self {
-            shapes,
-            normalized: false,
-        }
-    }
-
-    fn from_normalized(shapes: Vec<Shape>) -> Self {
-        Self {
-            shapes,
-            normalized: true,
-        }
-    }
-
-    pub fn shapes(&self) -> &[Shape] {
-        &self.shapes
-    }
-    pub fn into_shapes(self) -> Vec<Shape> {
-        self.shapes
-    }
-    pub fn is_empty(&self) -> bool {
-        self.shapes.is_empty()
-    }
-    pub fn bbox(&self) -> Option<BBox> {
-        self.shapes.iter().map(Shape::bbox).reduce(BBox::union)
-    }
-    pub fn area2(&self) -> i128 {
-        self.shapes.iter().map(Shape::area2).sum()
+    // Coverage fronts often overlap thousands of other fronts. Sweep
+    // them directly instead of allocating a quadratic intersection graph.
+    pub(crate) fn union_boxes(boxes: Vec<Shape>, limits: ResourceLimits) -> Result<Self> {
+        limits.shapes(boxes.len())?;
+        let refs: Vec<_> = boxes.iter().map(|b| (b, 0)).collect();
+        let strips = scan(&refs, Boolean::Or, limits)?;
+        Ok(Self::from_normalized(trace(
+            rectangle_edges(&strips),
+            limits,
+        )?))
     }
 
     pub fn normalized(&self, limits: ResourceLimits) -> Result<Self> {
@@ -89,23 +64,61 @@ impl Region {
             return Ok(Self::default());
         }
         if rhs.is_empty() && self.normalized && operation != Boolean::And {
-            limits.shapes(self.shapes.len())?;
-            limits.memory_for(self.shapes.len(), std::mem::size_of::<Shape>())?;
+            limits.shapes(self.len())?;
+            limits.memory(self.bytes())?;
             return Ok(self.clone());
         }
         if self.is_empty() && rhs.normalized && matches!(operation, Boolean::Or | Boolean::Xor) {
             return rhs.normalized(limits);
         }
-        let count = self.shapes.len() + rhs.shapes.len();
-        limits.memory_for(count, 240)?;
+        let count = self.len() + rhs.len();
         limits.shapes(count)?;
-        let all: Vec<_> = self
-            .shapes
+        if rhs.is_empty()
+            && operation == Boolean::Or
+            && let Some(normalized) = self.isolated_rects(limits)?
+        {
+            return Ok(normalized);
+        }
+        // A sparse selection mask (e.g. SRAM) may enclose millions of
+        // disjoint cuts. They need no common scanline arrangement.
+        if self.normalized
+            && rhs.normalized
+            && matches!(operation, Boolean::And | Boolean::Not)
+            && self.len() >= 1024
+            && self.len() / 64 >= rhs.len()
+        {
+            // The input never needs a pair graph or a full edge sweep.
+            // Charge two shape slots per cut (including vector growth),
+            // classification, and the independent selector indices.
+            let mut work = self.len().saturating_mul(2 * size_of::<Shape>() + 1);
+            for shape in rhs.iter() {
+                work = work.saturating_add(192);
+                if shape.vertex_count() > 16 {
+                    work = work.saturating_add(shape.vertex_count().saturating_mul(160));
+                }
+            }
+            limits.memory(work)?;
+            return self.select_sparse(rhs, operation, limits);
+        }
+        limits.memory_for(count, 240)?;
+        let left = self.to_shapes();
+        let right = rhs.to_shapes();
+        let all: Vec<_> = left
             .iter()
             .map(|shape| (shape, 0))
-            .chain(rhs.shapes.iter().map(|shape| (shape, 1)))
+            .chain(right.iter().map(|shape| (shape, 1)))
             .collect();
-        let grouped = groups(&all, 0, limits)?;
+        let grouped = if self.normalized
+            && rhs.normalized
+            && (operation == Boolean::Or || all.iter().any(|(s, _)| !s.manhattan()))
+        {
+            // Normalized inputs have no internal overlaps. Filler can sit
+            // inside a ring's bbox without touching its material. Certify the
+            // interaction before sending whole layers to the same arrangement.
+            cluster(&all, 0, true, false, limits)?
+        } else {
+            groups(&all, 0, limits)?
+        };
         let clusters: Vec<_> = grouped.chunk_by(|a, b| a.0 == b.0).collect();
         let eval_group = |group: &[(usize, usize)]| -> Result<Vec<Shape>> {
             if group.len() == 1 {
@@ -133,13 +146,49 @@ impl Region {
                 let strips = scan(&cluster, operation, limits)?;
                 trace(rectangle_edges(&strips), limits)
             } else {
-                trace(general_edges(&cluster, operation, limits)?, limits)
+                let edges = if cluster.iter().all(|(s, _)| {
+                    !s.any_edge(|e| {
+                        let (dx, dy) = e.vector();
+                        dx != 0 && dy != 0 && dx.abs() != dy.abs()
+                    })
+                }) {
+                    crate::octilinear::boundary(&cluster, operation, limits)?
+                } else {
+                    general_edges(&cluster, operation, limits)?
+                };
+                trace(edges, limits)
             }
         };
         let mut output = Vec::new();
         if clusters.len() >= 16 {
-            let batches: Result<Vec<Vec<Shape>>> =
-                clusters.par_iter().map(|group| eval_group(group)).collect();
+            // The common case is a large number of isolated cut rectangles.
+            // Allocate an output vector per batch, not per isolated shape.
+            let batches: Result<Vec<Vec<Shape>>> = clusters
+                .par_chunks(128)
+                .map(|groups| {
+                    let mut batch = Vec::with_capacity(groups.len());
+                    for &group in groups {
+                        if let [(_, i)] = group {
+                            let (shape, side) = all[*i];
+                            if !operation.apply(side == 0, side == 1) {
+                                continue;
+                            }
+                            if shape.as_rect().is_some()
+                                || (if side == 0 {
+                                    self.normalized
+                                } else {
+                                    rhs.normalized
+                                })
+                            {
+                                batch.push(shape.clone());
+                                continue;
+                            }
+                        }
+                        batch.extend(eval_group(group)?);
+                    }
+                    Ok(batch)
+                })
+                .collect();
             for mut parts in batches? {
                 limits.shapes(output.len() + parts.len())?;
                 output.append(&mut parts);
@@ -151,13 +200,91 @@ impl Region {
                 output.append(&mut parts);
             }
         }
-        output.sort_unstable();
+        if output.len() > 8192 {
+            output.par_sort_unstable()
+        } else {
+            output.sort_unstable()
+        }
+        Ok(Self::from_normalized(output))
+    }
+
+    /// Both inputs have disjoint interiors. Intersecting or subtracting
+    /// the mask can only shrink each input component. Whole components that
+    /// survive can thus be concatenated with the clipped boundary pieces.
+    fn select_sparse(
+        &self,
+        mask: &Self,
+        operation: Boolean,
+        limits: ResourceLimits,
+    ) -> Result<Self> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Action {
+            Keep,
+            Drop,
+            Clip,
+        }
+        let index = mask.index();
+        let mask_shapes = mask.to_shapes();
+        let indexed: Vec<_> = mask_shapes.iter().map(IndexedShape::new).collect();
+        let classify = |s: &Shape| {
+            let b = s.bbox();
+            let mut uncertain = false;
+            let inside = index.any(b, |i| {
+                if indexed[i].contains_box(b) {
+                    return true;
+                }
+                // Edge contact alone has no intersection area. A bounding
+                // box inside a hole can be excluded by exact disjointness.
+                if !uncertain
+                    && mask_shapes[i]
+                        .bbox()
+                        .intersection(b)
+                        .is_some_and(|r| r.area() > 0)
+                {
+                    uncertain = indexed[i].touches(&IndexedShape::new(s));
+                }
+                false
+            });
+            if !inside && uncertain {
+                Action::Clip
+            } else if inside == (operation == Boolean::And) {
+                Action::Keep
+            } else {
+                Action::Drop
+            }
+        };
+        let actions: Vec<_> = (0..self.len())
+            .into_par_iter()
+            .map(|i| classify(&self.shape(i)))
+            .collect();
+        let count = |action| actions.iter().filter(|&&a| a == action).count();
+        let keep = count(Action::Keep);
+        if keep == self.len() {
+            return Ok(self.clone());
+        }
+        let mut output = Vec::with_capacity(keep);
+        let mut boundary = Vec::with_capacity(count(Action::Clip));
+        for (s, action) in self.iter().zip(actions) {
+            match action {
+                Action::Keep => output.push(s.clone()),
+                Action::Clip => boundary.push(s.clone()),
+                Action::Drop => {}
+            }
+        }
+        if !boundary.is_empty() {
+            // The unnormalized constructor deliberately selects the general
+            // operation on the remaining candidates, with no recursion here.
+            let parts = Self::new(boundary).boolean(mask, operation, limits)?;
+            limits.shapes(keep.saturating_add(parts.len()))?;
+            output.extend(parts.into_shapes());
+            output.par_sort_unstable();
+        }
         Ok(Self::from_normalized(output))
     }
 
     /// Disjoint rectangles of the exact orthogonal fill, in scanline order.
     pub fn manhattan_rectangles(&self, limits: ResourceLimits) -> Result<Vec<BBox>> {
-        if !self.shapes.iter().all(Shape::manhattan) {
+        if !self.polygons().iter().all(Shape::manhattan) {
             return Err(Error::new(
                 "geometry.not_manhattan",
                 "rectangle decomposition requires orthogonal edges",
@@ -165,7 +292,7 @@ impl Region {
         }
         scan(
             &self
-                .shapes
+                .to_shapes()
                 .iter()
                 .map(|shape| (shape, 0))
                 .collect::<Vec<_>>(),
@@ -178,29 +305,36 @@ impl Region {
         if self.is_empty() || rhs.is_empty() {
             return Ok(Self::default());
         }
-        limits.memory_for(self.shapes.len() + rhs.shapes.len(), 128)?;
+        limits.memory_for(self.len() + rhs.len(), 128)?;
         let a = self.normalized(limits)?;
         let b = rhs.normalized(limits)?;
-        let index = SpatialIndex::new(b.shapes.iter().map(Shape::bbox));
-        let b_indexed: Vec<IndexedShape<'_>> = b.shapes.par_iter().map(IndexedShape::new).collect();
-        let output: Vec<Shape> = if a.shapes.len() >= 128 {
-            a.shapes
-                .into_par_iter()
-                .filter(|shape| {
-                    let s_idx = IndexedShape::new(shape);
-                    index.any(shape.bbox(), |i| s_idx.touches(&b_indexed[i]))
+        let index = b.index();
+        let polys = crate::PolygonIndex::new(&b);
+        let keep: Vec<_> = (0..a.len())
+            .into_par_iter()
+            .map(|i| {
+                let bbox = a.bounds(i);
+                let mut query = None;
+                index.any(bbox, |j| {
+                    if let Some(r) = b.rect(j) {
+                        if a.rect(i).is_some() || r.contains(bbox) {
+                            return true;
+                        }
+                        return a.shape(i).touches(&Shape::from_valid_rect(r));
+                    }
+                    let target = polys.get(j).expect("polygon");
+                    if target.contains_box(bbox) {
+                        return true;
+                    }
+                    let s = query.get_or_insert_with(|| a.shape(i));
+                    target.touches(&IndexedShape::new(s))
                 })
-                .collect()
-        } else {
-            a.shapes
-                .into_iter()
-                .filter(|shape| {
-                    let s_idx = IndexedShape::new(shape);
-                    index.any(shape.bbox(), |i| s_idx.touches(&b_indexed[i]))
-                })
-                .collect()
-        };
-        Ok(Self::from_normalized(output))
+            })
+            .collect();
+        if keep.iter().all(|v| *v) {
+            return Ok(a);
+        }
+        Ok(a.select(|i| keep[i]))
     }
 
     /// Minkowski dilation or erosion by an axis-aligned rectangle.
@@ -214,7 +348,7 @@ impl Region {
         }
         if dx >= 0 && dy >= 0 {
             let mut swept = Vec::new();
-            for shape in &self.shapes {
+            for shape in self.iter() {
                 if let Some(bbox) = shape.as_rect() {
                     swept.push(Shape::rectangle(BBox {
                         min: bbox.min.translated(-dx, -dy)?,
@@ -238,6 +372,9 @@ impl Region {
                         swept.push(Shape::polygon(hull, Vec::new())?);
                     }
                 }
+            }
+            if swept.len() >= 256 && swept.iter().all(Shape::manhattan) {
+                return Self::union_boxes(swept, limits);
             }
             return Self::new(swept).normalized(limits);
         }
@@ -263,7 +400,8 @@ impl Region {
 
     /// Connected components of a normalized region, including point contacts.
     pub fn component_labels(&self, limits: ResourceLimits) -> Result<Vec<usize>> {
-        let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
+        let shapes = self.to_shapes();
+        let all: Vec<_> = shapes.iter().map(|shape| (shape, 0)).collect();
         let groups = cluster(&all, 0, true, self.normalized, limits)?;
         let mut labels = vec![0; all.len()];
         for (root, i) in groups {
@@ -279,19 +417,20 @@ impl Region {
 
     /// Indices in the result refer to this pre-normalized region.
     pub fn components_on_normalized(&self, limits: ResourceLimits) -> Result<Vec<Component>> {
-        let all: Vec<_> = self.shapes.iter().map(|shape| (shape, 0)).collect();
+        let shapes = self.to_shapes();
+        let all: Vec<_> = shapes.iter().map(|shape| (shape, 0)).collect();
         let groups = cluster(&all, 0, true, self.normalized, limits)?;
         let mut components = Vec::new();
         for group in groups.chunk_by(|a, b| a.0 == b.0) {
             let mut component = Component {
-                bbox: self.shapes[group[0].1].bbox(),
+                bbox: shapes[group[0].1].bbox(),
                 area2: 0,
                 perimeter: Perimeter::default(),
                 parts: Vec::new(),
                 holes: Vec::new(),
             };
             for &(_, i) in group {
-                let shape = &self.shapes[i];
+                let shape = &shapes[i];
                 component.parts.push(i);
                 component.bbox = component.bbox.union(shape.bbox());
                 component.area2 += shape.area2();
@@ -316,7 +455,7 @@ impl Region {
         let complement = Self::new(vec![frame.clone()]).boolean(self, Boolean::Not, limits)?;
         Ok(Self::new(
             complement
-                .shapes
+                .into_shapes()
                 .into_iter()
                 .filter(|shape| shape.bbox() != frame.bbox())
                 .collect(),
@@ -351,6 +490,7 @@ fn cluster(
     let mut components = DisjointSet::new(all.len());
     if all.len() >= 512 {
         let visits = std::sync::atomic::AtomicUsize::new(0);
+        let stored = std::sync::atomic::AtomicUsize::new(0);
         let pairs: Result<Vec<Vec<(usize, usize)>>> = all
             .par_chunks(512)
             .enumerate()
@@ -375,6 +515,11 @@ fn cluster(
                                     idx[i].touches(&idx[j])
                                 }
                             }) {
+                                if local.len().is_multiple_of(256) {
+                                    let reserved =
+                                        stored.fetch_add(256, std::sync::atomic::Ordering::Relaxed);
+                                    limits.memory_for(reserved.saturating_add(1), 32)?;
+                                }
                                 local.push((i, j));
                             }
                         }
@@ -906,9 +1051,20 @@ fn lattice_point(p: &QPoint) -> Result<Point> {
     ))
 }
 
-fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
+pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
     limits.memory_for(edges.len(), 240)?;
-    edges.sort_unstable();
+    // Find outgoing edge runs independently. Which way to turn at a point
+    // contact still depends on the traced face, so keep that choice ordered.
+    let large = edges.len() >= 32768;
+    if large {
+        edges.par_sort_unstable();
+    } else {
+        edges.sort_unstable();
+    }
+    let first = |edge: &Edge| edges.partition_point(|e| e.start < edge.end);
+    let links: Option<Vec<usize>> = (large
+        && limits.max_memory_bytes / (240 + size_of::<usize>()) >= edges.len())
+    .then(|| edges.par_iter().map(first).collect());
     let mut used = vec![false; edges.len()];
     let mut shells = Vec::new();
     let mut holes = Vec::new();
@@ -922,9 +1078,9 @@ fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
             let edge = edges[current];
             used[current] = true;
             ring.push(edge.start);
-            let lo = edges.partition_point(|e| e.start < edge.end);
-            let hi = edges.partition_point(|e| e.start <= edge.end);
-            let next = (lo..hi)
+            let lo = links.as_ref().map_or_else(|| first(&edge), |v| v[current]);
+            let next = (lo..edges.len())
+                .take_while(|&j| edges[j].start == edge.end)
                 .filter(|&j| !used[j] || j == i)
                 .max_by(|&a, &b| turn_cmp(edge, edges[a], edges[b]))
                 .ok_or_else(|| {
@@ -944,6 +1100,11 @@ fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
         } else if signed_area2(&ring) < 0 {
             holes.push(ring);
         }
+    }
+    drop(links);
+    drop(edges);
+    if holes.is_empty() {
+        return Ok(shells.into_iter().map(|(shape, _)| shape).collect());
     }
     let index = SpatialIndex::new(shells.iter().map(|(shape, _)| shape.bbox()));
     for hole in holes {
@@ -1049,4 +1210,106 @@ pub(crate) fn clipped_area(shapes: &[Shape], bbox: BBox) -> BigRational {
         });
     }
     sum / big(2)
+}
+
+#[test]
+fn octilinear_faces_match_the_rational_arrangement() {
+    fn diamond(x: i64, y: i64, r: i64) -> Shape {
+        Shape::polygon(
+            vec![
+                Point::new(x - r, y),
+                Point::new(x, y - r),
+                Point::new(x + r, y),
+                Point::new(x, y + r),
+            ],
+            Vec::new(),
+        )
+        .unwrap()
+    }
+    let a = diamond(-3, 0, 7);
+    let b = Shape::rectangle(BBox::new(-6, -4, 0, 4)).unwrap();
+    let limits = ResourceLimits::default();
+    for x in -9..=6 {
+        let c = diamond(x, x.rem_euclid(3), 5);
+        let input = [(&a, 0), (&b, 0), (&c, 1)];
+        for op in [Boolean::Or, Boolean::And, Boolean::Not, Boolean::Xor] {
+            let classify =
+                |edges: Result<Vec<Edge>>| edges.and_then(|e| trace(e, limits)).map_err(|e| e.code);
+            assert_eq!(
+                classify(crate::octilinear::boundary(&input, op, limits)),
+                classify(general_edges(&input, op, limits)),
+                "x={x}, op={op:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_selection_matches_complete_boolean_with_holes_and_edge_contacts() {
+    let limits = ResourceLimits::default();
+    let ring = |x: i64, y: i64, n: i64| {
+        vec![
+            Point::new(x, y),
+            Point::new(x + n, y),
+            Point::new(x + n, y + n),
+            Point::new(x, y + n),
+        ]
+    };
+    let mask = Region::new(vec![
+        Shape::polygon(ring(2, 2, 105), vec![ring(20, 20, 20)]).unwrap(),
+        Shape::polygon(
+            vec![
+                Point::new(109, 20),
+                Point::new(145, 56),
+                Point::new(109, 92),
+            ],
+            vec![],
+        )
+        .unwrap(),
+    ])
+    .normalized(limits)
+    .unwrap();
+    let cuts = Region::new(
+        (0..1100)
+            .map(|i| {
+                let (x, y) = ((i % 40) * 4, (i / 40) * 4);
+                Shape::rectangle(BBox::new(x, y, x + 2, y + 2)).unwrap()
+            })
+            .collect(),
+    );
+    let normalized = cuts.normalized(limits).unwrap();
+    for op in [Boolean::And, Boolean::Not] {
+        let expected = cuts.boolean(&mask, op, limits).unwrap();
+        let selected = normalized.boolean(&mask, op, limits).unwrap();
+        assert_eq!(selected.to_shapes(), expected.to_shapes());
+    }
+}
+
+#[test]
+fn sparse_selectors_charge_only_the_required_working_set() {
+    let limits = ResourceLimits::default();
+    let cuts = Region::new(
+        (0..2000)
+            .map(|i| Shape::rectangle(BBox::new(2 * i, 0, 2 * i + 1, 1)).unwrap())
+            .collect(),
+    )
+    .normalized(limits)
+    .unwrap();
+    let mask = Region::new(vec![Shape::rectangle(BBox::new(-1, -1, 2000, 2)).unwrap()])
+        .normalized(limits)
+        .unwrap();
+    let small = ResourceLimits {
+        max_memory_bytes: 300_000,
+        ..limits
+    };
+    let kept = cuts.boolean(&mask, Boolean::And, small).unwrap();
+    assert_eq!(kept.len(), 1000);
+    let tiny = ResourceLimits {
+        max_memory_bytes: 1000,
+        ..limits
+    };
+    assert_eq!(
+        cuts.boolean(&mask, Boolean::And, tiny).unwrap_err().code,
+        "limit.memory"
+    );
 }

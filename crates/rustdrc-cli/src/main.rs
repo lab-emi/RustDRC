@@ -8,12 +8,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use rayon::prelude::*;
+
 use rustdrc_geom::{Error, ResourceLimits, Result};
-use rustdrc_hier::{
-    Layers, Layout, RuleFinding, evaluate_with_precomputed_layers, local_checks_with_device,
-    suite_needed_layers,
-};
+use rustdrc_hier::{Layout, Profile, RuleFinding, local_checks_with_device};
 use rustdrc_rules::{Deck, Pdk, Suite, importer};
 use rusteda_compute::device::{DeviceChoice, DeviceDecision, WorkloadProfile, select_device};
 
@@ -155,6 +152,7 @@ struct CheckArgs {
     flat: bool,
     #[arg(long, default_value_t = 100_000, value_parser = clap::value_parser!(i64).range(1..))]
     tile_dbu: i64,
+    /// Include non-deterministic stage, rule and layer timings in JSON.
     #[arg(long)]
     timing: bool,
     #[arg(long)]
@@ -162,7 +160,7 @@ struct CheckArgs {
     #[arg(long)]
     out_overlay: Option<PathBuf>,
     /// Write individual per-suite JSON reports (`main=path`, `antenna=path`, `latchup=path`, `density=path`)
-    /// from one shared GDS parse, flatten, and layer-normalization pass.
+    /// from one shared layout parse.
     #[arg(long = "suite-out", value_name = "SUITE=PATH")]
     suite_out: Vec<String>,
     /// Write individual per-suite KLayout .lyrdb files (`main=path`, `antenna=path`, ...).
@@ -177,6 +175,10 @@ struct CheckArgs {
 
 #[derive(Args)]
 struct LimitArgs {
+    /// Trusted large layouts only. Raise caps to 2 GiB input, 250M shapes
+    /// and a 24 GiB work budget. Individual limit switches take precedence.
+    #[arg(long)]
+    full_chip: bool,
     #[arg(long)]
     max_input_bytes: Option<u64>,
     #[arg(long)]
@@ -191,7 +193,12 @@ struct LimitArgs {
 
 impl LimitArgs {
     fn limits(&self) -> ResourceLimits {
-        let limits = ResourceLimits::default();
+        let mut limits = ResourceLimits::default();
+        if self.full_chip {
+            limits.max_input_bytes = 2 << 30;
+            limits.max_shapes = 250_000_000;
+            limits.max_memory_bytes = 24usize.saturating_mul(1 << 30);
+        }
         ResourceLimits {
             max_input_bytes: self.max_input_bytes.unwrap_or(limits.max_input_bytes),
             max_shapes: self.max_shapes.unwrap_or(limits.max_shapes),
@@ -272,7 +279,12 @@ fn run_check(args: CheckArgs, opts: &GlobalOpts) -> u8 {
     let pdk = args.pdk;
     let suite = args.suite.into();
     let start = Instant::now();
-    let (mut report, decision) = match check(&args, pdk, suite, opts) {
+    let profile = if args.timing {
+        Profile::enabled()
+    } else {
+        Profile::default()
+    };
+    let (mut report, decision) = match check(&args, pdk, suite, opts, &profile) {
         Ok((report, decision)) => (report, Some(decision)),
         Err(error) => (Report::unverified(pdk, suite, error), None),
     };
@@ -284,6 +296,8 @@ fn run_check(args: CheckArgs, opts: &GlobalOpts) -> u8 {
     }
     if args.timing {
         report.wall_ms = Some(start.elapsed().as_millis());
+        report.timing =
+            profile.snapshot(report.diagnostic.is_none().then_some(&report.rule_counts));
     }
     let code = report.exit_code();
     if opts.json {
@@ -354,6 +368,7 @@ fn check(
     pdk: Pdk,
     suite: Suite,
     opts: &GlobalOpts,
+    profile: &Profile,
 ) -> Result<(Report, DeviceDecision)> {
     let limits = args.limits.limits();
     let deck = if let Some(path) = &args.deck {
@@ -401,113 +416,98 @@ fn check(
         .num_threads(opts.threads)
         .build()
         .map_err(|e| Error::new("engine.thread_pool", e.to_string()))?;
-    let shared_multi = !suite_outs.is_empty() || suite == Suite::All;
     let (layout, findings, density_decision, per_suite_findings) =
         pool.install(|| -> Result<_> {
-            let layout = Layout::open(&args.gds, &deck, suite, args.top.as_deref(), limits)?;
-            if shared_multi {
-                // Single flatten + single parallel layer precomputation + concurrent suite evaluation.
-                let masks = layout.flatten(limits)?;
-                let mut layers = Layers::new(&deck, &masks, layout.units, limits);
-                let requested: Vec<Suite> = if !suite_outs.is_empty() {
-                    let mut list = Vec::new();
-                    for &(s, _) in &suite_outs {
-                        if !list.contains(&s) {
-                            list.push(s);
-                        }
-                    }
-                    list
-                } else {
-                    vec![Suite::Main, Suite::Density, Suite::Latchup, Suite::Antenna]
-                };
-                let mut needed: Vec<&str> = Vec::new();
-                for &sub in &requested {
-                    if sub == Suite::Antenna {
-                        needed.extend(rustdrc_antenna::antenna_needed_layers(&deck));
-                    } else {
-                        needed.extend(suite_needed_layers(&deck, sub));
-                    }
-                }
-                needed.sort_unstable();
-                needed.dedup();
-                if !needed.is_empty() {
-                    layers.precompute_parallel(&needed)?;
-                }
-                let layers_ref: &Layers<'_> = &layers;
-                let evaluated: Vec<(Suite, Vec<RuleFinding>, usize, Option<DeviceDecision>)> =
-                    requested
-                        .par_iter()
-                        .map(|&sub| -> Result<_> {
-                            let sub_enabled = deck.rules.iter().filter(|r| r.suite == sub).count();
-                            if sub_enabled == 0 {
-                                return Ok((sub, Vec::new(), 0, None));
-                            }
-                            if sub == Suite::Antenna {
-                                let f = rustdrc_antenna::check_antenna_with_precomputed_layers(
-                                    &deck,
-                                    layers_ref,
-                                    layout.units,
-                                    limits,
-                                )?;
-                                Ok((sub, f, sub_enabled, None))
-                            } else {
-                                let bbox = (sub == Suite::Density)
-                                    .then_some(layout.chip_bbox)
-                                    .flatten();
-                                let (f, dec) = evaluate_with_precomputed_layers(
-                                    &deck,
-                                    layers_ref,
-                                    layout.units,
-                                    sub,
-                                    bbox,
-                                    limits,
-                                    opts.device,
-                                )?;
-                                Ok((sub, f, sub_enabled, dec))
-                            }
-                        })
-                        .collect::<Result<_>>()?;
-                let mut all_findings: Vec<RuleFinding> = Vec::new();
-                let mut density_decision: Option<DeviceDecision> = None;
-                let mut per_suite: Vec<(Suite, Vec<RuleFinding>, usize)> = Vec::new();
-                for (sub, sub_findings, sub_enabled, dec) in evaluated {
-                    if let Some(d) = dec
-                        && (density_decision.is_none() || d.uses_gpu())
-                    {
-                        density_decision = Some(d);
-                    }
-                    limits.violations(all_findings.len().saturating_add(sub_findings.len()))?;
-                    limits
-                        .memory_for(all_findings.len().saturating_add(sub_findings.len()), 512)?;
-                    all_findings.extend(sub_findings.iter().cloned());
-                    per_suite.push((sub, sub_findings, sub_enabled));
-                }
-                return Ok((layout, all_findings, density_decision, per_suite));
-            }
-            let (mut findings, density_decision) = local_checks_with_device(
-                &layout,
+            let load_suite = if suite_outs.is_empty() {
+                suite
+            } else {
+                Suite::All
+            };
+            let layout = Layout::open_profiled(
+                &args.gds,
                 &deck,
-                suite,
-                args.flat,
-                args.tile_dbu,
+                load_suite,
+                args.top.as_deref(),
                 limits,
-                opts.device,
+                profile.clone(),
             )?;
-            if suite.selects(Suite::Antenna) && deck.rules.iter().any(|r| r.suite == Suite::Antenna)
-            {
-                let masks = layout.flatten(limits)?;
-                let antenna = rustdrc_antenna::check_antenna(&deck, &masks, layout.units, limits)?;
-                limits.violations(findings.len().saturating_add(antenna.len()))?;
-                limits.memory_for(findings.len().saturating_add(antenna.len()), 512)?;
-                findings.extend(antenna);
+            let mut requested = if suite == Suite::All {
+                vec![Suite::Main, Suite::Density, Suite::Latchup, Suite::Antenna]
+            } else {
+                vec![suite]
+            };
+            for &(s, _) in &suite_outs {
+                if !requested.contains(&s) {
+                    requested.push(s);
+                }
             }
-            Ok((layout, findings, density_decision, Vec::new()))
+            let mut all_findings: Vec<RuleFinding> = Vec::new();
+            let mut density_decision: Option<DeviceDecision> = None;
+            let mut per_suite = Vec::new();
+            let share = !args.flat
+                && suite == Suite::All
+                && deck.rules.iter().any(|r| r.suite == Suite::Antenna);
+            let mut seeds = None;
+            for sub in requested {
+                let sub_enabled = deck.rules.iter().filter(|r| r.suite == sub).count();
+                let (sub_findings, dec) = if sub_enabled == 0 {
+                    (Vec::new(), None)
+                } else if share && sub == Suite::Latchup {
+                    let prefix = rustdrc_antenna::seed_layers(&deck);
+                    let (found, batch) = rustdrc_hier::latchup_with_seeds(
+                        &layout,
+                        &deck,
+                        args.tile_dbu,
+                        limits,
+                        &prefix,
+                    )?;
+                    seeds = Some(batch);
+                    (found, None)
+                } else if sub == Suite::Antenna {
+                    let found = if let Some(batch) = seeds.take() {
+                        rustdrc_antenna::check_layout_with_seeds(
+                            &deck,
+                            &layout,
+                            args.tile_dbu,
+                            limits,
+                            batch,
+                        )?
+                    } else {
+                        rustdrc_antenna::check_layout(&deck, &layout, args.tile_dbu, limits)?
+                    };
+                    (found, None)
+                } else {
+                    local_checks_with_device(
+                        &layout,
+                        &deck,
+                        sub,
+                        args.flat,
+                        args.tile_dbu,
+                        limits,
+                        opts.device,
+                    )?
+                };
+                if dec.is_some() {
+                    density_decision = dec;
+                }
+                if suite_outs.iter().any(|(s, _)| *s == sub) {
+                    per_suite.push((sub, sub_findings.clone(), sub_enabled));
+                }
+                if suite.selects(sub) {
+                    let total = all_findings.len().saturating_add(sub_findings.len());
+                    limits.violations(total)?;
+                    limits.memory_for(total, 512)?;
+                    all_findings.extend(sub_findings);
+                }
+            }
+            Ok((layout, all_findings, density_decision, per_suite))
         })?;
     let decision = match density_decision {
         Some(decision) => decision,
         None => select_device(opts.device, &WorkloadProfile::serial_or_io(opts.threads))
             .map_err(|err| Error::new("compute.device", err.to_string()))?,
     };
+    let _report_timer = profile.stage("report_write_ms");
     for (sub_suite, out_path) in &suite_outs {
         if let Some((_, sub_findings, sub_enabled)) =
             per_suite_findings.iter().find(|(s, _, _)| s == sub_suite)

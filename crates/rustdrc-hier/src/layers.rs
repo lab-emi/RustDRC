@@ -10,7 +10,8 @@ use crate::{MaskRegions, Units};
 
 /// Normalizes each input mask and evaluates each derivation once per work unit.
 pub struct Layers<'a> {
-    deck: &'a Deck,
+    pub profile: crate::Profile,
+    pub(crate) deck: &'a Deck,
     masks: &'a MaskRegions,
     units: Units,
     limits: ResourceLimits,
@@ -27,6 +28,7 @@ impl<'a> Layers<'a> {
         limits: ResourceLimits,
     ) -> Self {
         Self {
+            profile: crate::Profile::default(),
             deck,
             masks,
             units,
@@ -35,6 +37,11 @@ impl<'a> Layers<'a> {
             normalized_masks: BTreeMap::new(),
             retained: 0,
         }
+    }
+
+    pub fn with_profile(mut self, profile: &crate::Profile) -> Self {
+        self.profile = profile.clone();
+        self
     }
 
     pub fn raw(&mut self, name: &str) -> Result<Arc<Region>> {
@@ -86,11 +93,34 @@ impl<'a> Layers<'a> {
     /// Precompute a set of layers and all their transitive dependencies in
     /// level-by-level topological order, evaluating independent layers in parallel.
     pub fn precompute_parallel(&mut self, targets: &[&str]) -> Result<()> {
+        self.precompute(targets, false)
+    }
+
+    /// The caller will only read the requested outputs, so temporary inputs
+    /// can be freed after the last dependent level completes.
+    pub fn precompute_outputs(&mut self, targets: &[&str]) -> Result<()> {
+        self.precompute(targets, true)
+    }
+
+    fn precompute(&mut self, targets: &[&str], release: bool) -> Result<()> {
+        let profile = self.profile.clone();
         let deck = self.deck;
         let mut depths: BTreeMap<&'a str, usize> = BTreeMap::new();
         let mut visiting: BTreeSet<String> = BTreeSet::new();
         for &name in targets {
             measure_depth(deck, name, &mut depths, &mut visiting)?;
+        }
+        let mut last_use = BTreeMap::new();
+        if release {
+            for (&name, &level) in &depths {
+                for src in deck.layers[name].sources() {
+                    let last = last_use.entry(src).or_insert(0);
+                    *last = level.max(*last);
+                }
+            }
+            for target in targets {
+                last_use.remove(target);
+            }
         }
         let max_depth = depths.values().copied().max().unwrap_or(0);
         // Level 0: normalize all uncached unique LayerKey GDS masks in parallel.
@@ -112,7 +142,8 @@ impl<'a> Layers<'a> {
             }
         }
         if !raw_keys.is_empty() {
-            let scratch = self.limits.after_reserving(self.retained)?;
+            let _normalize = profile.stage("layer_normalize_ms");
+            let scratch = self.limits.after_reserving(self.retained_bytes())?;
             let keys_vec: Vec<LayerKey> = raw_keys.into_iter().collect();
             let masks = self.masks;
             let normalized: Result<Vec<(LayerKey, Region)>> = keys_vec
@@ -147,10 +178,12 @@ impl<'a> Layers<'a> {
             if pending.is_empty() {
                 continue;
             }
-            let scratch = self.limits.after_reserving(self.retained)?;
+            let scratch = self.limits.after_reserving(self.retained_bytes())?;
+            let _derive = profile.stage("layer_derive_ms");
             let computed: Vec<(String, Region)> = {
                 let this: &Self = self;
                 let eval_one = |name: &str| -> Result<(String, Region)> {
+                    let start = this.profile.start();
                     let def = this
                         .deck
                         .layers
@@ -184,6 +217,7 @@ impl<'a> Layers<'a> {
                             a.boolean(&b, op, scratch)?
                         }
                     };
+                    this.profile.layer(name, start, region.len());
                     Ok((name.to_owned(), region))
                 };
                 if pending.len() > 1 {
@@ -195,6 +229,23 @@ impl<'a> Layers<'a> {
                     vec![eval_one(pending[0])?]
                 }
             };
+            for (&name, &last) in &last_use {
+                if last == level
+                    && let Some(value) = self.cache.remove(name)
+                {
+                    if let Layer::Gds {
+                        gds_layer,
+                        gds_datatype,
+                    } = deck.layers[name]
+                    {
+                        self.normalized_masks
+                            .remove(&LayerKey::new(gds_layer, gds_datatype));
+                    }
+                    if Arc::strong_count(&value) == 1 {
+                        self.retained = self.retained.saturating_sub(region_bytes(&value));
+                    }
+                }
+            }
             for (name, region) in computed {
                 let region = self.retain(region)?;
                 self.cache.insert(name, region);
@@ -212,6 +263,7 @@ impl<'a> Layers<'a> {
             .layers
             .get(name)
             .ok_or_else(|| Error::new("deck.layer", format!("no layer {name}")))?;
+        let start = self.profile.start();
         let value = match def {
             Layer::Gds {
                 gds_layer,
@@ -221,7 +273,7 @@ impl<'a> Layers<'a> {
                 if let Some(region) = self.normalized_masks.get(&key) {
                     return Ok(region.clone());
                 }
-                let scratch = self.limits.after_reserving(self.retained)?;
+                let scratch = self.limits.after_reserving(self.retained_bytes())?;
                 let region = self
                     .masks
                     .get(&key)
@@ -241,13 +293,14 @@ impl<'a> Layers<'a> {
                 let result = input.size(
                     self.units.dbu(*dx_nm)?,
                     self.units.dbu(*dy_nm)?,
-                    self.limits.after_reserving(self.retained)?,
+                    self.limits.after_reserving(self.retained_bytes())?,
                 )?;
                 self.retain(result)?
             }
             Layer::Interacting { a, b } => {
                 let (a, b) = (self.get(a)?, self.get(b)?);
-                let result = a.interacting(&b, self.limits.after_reserving(self.retained)?)?;
+                let result =
+                    a.interacting(&b, self.limits.after_reserving(self.retained_bytes())?)?;
                 self.retain(result)?
             }
             Layer::Or { a, b }
@@ -261,23 +314,46 @@ impl<'a> Layers<'a> {
                     _ => Boolean::Xor,
                 };
                 let (a, b) = (self.get(a)?, self.get(b)?);
-                let result = a.boolean(&b, op, self.limits.after_reserving(self.retained)?)?;
+                let result =
+                    a.boolean(&b, op, self.limits.after_reserving(self.retained_bytes())?)?;
                 self.retain(result)?
             }
         };
+        if !matches!(def, Layer::Gds { .. }) {
+            self.profile.layer(name, start, value.len());
+        }
         self.cache.insert(name.into(), value.clone());
         Ok(value)
     }
 
+    /// Compute one stage in an independent cache, preserving caller-owned layers.
+    pub fn stage(&self, name: &str, limits: ResourceLimits) -> Result<Region> {
+        if let Ok(value) = self.cached(name) {
+            return Ok(value.as_ref().clone());
+        }
+        let mut layer =
+            Self::new(self.deck, self.masks, self.units, limits).with_profile(&self.profile);
+        Ok(layer.get(name)?.as_ref().clone())
+    }
+
+    pub(crate) fn set(&mut self, name: &str, region: Region) -> Result<()> {
+        let r = self.retain(region)?;
+        self.cache.insert(name.to_owned(), r);
+        Ok(())
+    }
+
+    // Lazy indices can appear after retention. Charge the current sizes,
+    // keeping the geometry balance independent of index construction.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.cache
+            .values()
+            .fold(self.retained, |n, r| n.saturating_add(r.index_bytes()))
+    }
+
     fn retain(&mut self, value: Region) -> Result<Arc<Region>> {
-        self.retained = self.retained.saturating_add(
-            value
-                .shapes()
-                .iter()
-                .map(|s| 96usize.saturating_add(s.vertex_count().saturating_mul(16)))
-                .sum::<usize>(),
-        );
-        self.limits.memory(self.retained)?;
+        self.retained = self.retained.saturating_add(region_bytes(&value));
+        self.limits
+            .memory(self.retained_bytes().saturating_add(value.index_bytes()))?;
         Ok(Arc::new(value))
     }
 }
@@ -317,4 +393,8 @@ fn measure_depth<'d>(
     visiting.remove(name);
     depths.insert(canonical.as_str(), d);
     Ok(d)
+}
+
+fn region_bytes(value: &Region) -> usize {
+    value.bytes().saturating_sub(value.index_bytes())
 }

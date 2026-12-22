@@ -2,6 +2,7 @@
 
 //! Hierarchy traversal, exact derived layers and spatially tiled rule evaluation.
 
+mod density;
 mod engine;
 mod layers;
 mod layout;
@@ -11,6 +12,12 @@ pub use engine::{
     local_checks_with_device, suite_needed_layers,
 };
 pub use layers::Layers;
-pub use layout::{Layout, MaskRegions, Units};
+pub use layout::{Layout, MaskRegions, Units, active_masks};
 
 pub use rustdrc_geom::{DeviceChoice, DeviceDecision, ResourceLimits};
+
+mod profile;
+pub use profile::{Profile, Timing};
+mod extract;
+mod tiles;
+pub use tiles::{LayerBatch, latchup_with_seeds};
