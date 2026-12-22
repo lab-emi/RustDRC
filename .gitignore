@@ -1,3 +1,4 @@
 /target/
 AGENTS.md
 HANDOFF.md
+__pycache__/

@@ -8,6 +8,7 @@
     python3 benchmarks/bench_ihp_tapeouts.py --phase baseline --binary <original>
     python3 benchmarks/bench_ihp_tapeouts.py --phase calibration --pdk-dir <tech/drc>
     python3 benchmarks/bench_ihp_tapeouts.py --phase run
+    python3 benchmarks/bench_ihp_tapeouts.py --phase p21 --deck-profile maximal --output-dir NEW_DIR --design-dir LAYOUTS
 
 To reproduce the 32 GiB host campaign, replace the last command with these
 two calls. The expanded 02_tt_ihp0p2 flat estimate needs more than 24 GiB.
@@ -46,7 +47,8 @@ RELEASE = (
     Path(os.environ.get("CARGO_TARGET_DIR", ROOT / ".work/target/RustDRC")) / "release"
 )
 MANIFEST = json.loads((HERE / "ihp_tapeouts.json").read_text())
-DECK = MODULE / "fixtures/pdk/ihp-sg13g2-drc-deck.json"
+DECKS = {p: MODULE / "fixtures/pdk" / f"ihp-sg13g2-{suffix}drc-deck.json"
+         for p, suffix in (("standard", ""), ("maximal", "maximal-"))}
 CHART = {
     "source": "Supplied cross-host chart. No assertion of deck, hardware, switch or design revision equivalence.",
     "klayout_version": "0.30.9",
@@ -250,7 +252,8 @@ def probe(binary, folder, key, suite, flags, prefix, timeout=1800):
         *flags,
     ]
     row, out = measure(argv, prefix, timeout)
-    row.update(design=key, suite=suite, flags=flags)
+    row.update(design=key, suite=suite, flags=flags, stdout_sha256=digest(out),
+               stderr_sha256=digest(Path(str(prefix) + ".log")))
     if out.stat().st_size and not row["stop"]:
         data = json.loads(out.read_bytes())
         violations = data.pop("violations", None)
@@ -420,7 +423,20 @@ def calibration(pdk, folder, out):
     return r
 
 
-def cases(phase, designs):
+def cases(phase, designs, profile="standard"):
+    if phase == "p21":
+        history = json.loads((HERE / "p21-history.json").read_text())
+        for r in history["profiles"][profile]["rows"]:
+            # Replay the recorded case order, flags and marker caps, never arbitrary argv.
+            if r["design"] in designs:
+                flags = r["flags"]
+                if flags[:2] != ["--deck-profile", profile] or not re.fullmatch(
+                    r"--full-chip --device (?:auto|cpu) --threads (?:1|4|12)(?: --max-violations 5000000)?",
+                    " ".join(flags[2:]),
+                ):
+                    raise ValueError("unexpected P2.1 options")
+                yield r["design"], r["suite"], flags[2:], r["timeout_s"]
+        return
     if phase == "baseline":
         for key in designs:
             for suite in ("main", "antenna", "density", "latchup", "all"):
@@ -478,8 +494,9 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
-        "--phase", choices=["catalog", "baseline", "run", "calibration"], default="run"
+        "--phase", choices=["catalog", "baseline", "run", "calibration", "p21"], default="run"
     )
+    parser.add_argument("--deck-profile", choices=DECKS, default="standard")
     parser.add_argument("--design-dir", type=Path)
     parser.add_argument("--output-dir", type=Path, default=WORK)
     parser.add_argument(
@@ -514,6 +531,18 @@ def main():
         args.phase != "run" or args.max_memory_bytes <= 0
     ):
         parser.error("--max-memory-bytes needs --phase run and a positive byte count")
+    deck = DECKS[args.deck_profile]
+    source = {
+        "commit": command("git", "rev-parse", "HEAD"),
+        "clean": not command("git", "status", "--porcelain", "--untracked-files=normal"),
+        "runner_sha256": digest(Path(__file__)),
+        "manifest_sha256": digest(HERE / "ihp_tapeouts.json"),
+        "phase": args.phase,
+    }
+    if args.phase == "p21":
+        source["history_sha256"] = digest(HERE / "p21-history.json")
+        if not source["clean"] or command("git", "status", "--porcelain", "--ignore-submodules=none", cwd=ROOT):
+            parser.error("P2.1 needs a clean recursive checkout")
     out = args.output_dir.resolve()
     folder = (args.design_dir or out / "designs").resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -524,6 +553,10 @@ def main():
     file = out / "results.json"
     if file.exists():
         receipt = json.loads(file.read_text())
+        if receipt.get("deck_profile") != args.deck_profile or receipt.get("deck_sha256") != digest(deck):
+            parser.error("use a new output directory for a different or unrecorded profile")
+        if (args.phase == "p21" or receipt.get("source", {}).get("phase") == "p21") and receipt.get("source") != source:
+            parser.error("use a new output directory for P2.1 or a changed revision")
     else:
         receipt = {
             "schema": "rustdrc.ihp-tapeouts.v1",
@@ -550,10 +583,12 @@ def main():
                     ("RustEDA-Common", MODULE.parent / "RustEDA-Common"),
                 ]
             },
-            "deck_sha256": digest(DECK),
+            "deck_sha256": digest(deck),
+            "deck_profile": args.deck_profile,
+            "source": source,
         }
     if args.pdk_dir:
-        receipt["coverage"] = coverage(args.pdk_dir.resolve(), DECK)
+        receipt["coverage"] = coverage(args.pdk_dir.resolve(), deck)
     if args.phase == "calibration":
         if not args.pdk_dir:
             parser.error("--pdk-dir is needed for calibration")
@@ -572,12 +607,15 @@ def main():
     binary = args.binary.resolve()
     sha = digest(binary)
     section = "baseline" if args.phase == "baseline" else "optimized"
+    if args.phase == "p21" and receipt["binaries"].get(section, {}).get("sha256", sha) != sha:
+        parser.error("P2.1 does not mix binaries")
     receipt["binaries"][section] = {"path": str(binary), "sha256": sha}
     logs = out / section / sha[:12]
     logs.mkdir(parents=True, exist_ok=True)
-    for key, suite, flags, deadline in cases(args.phase, keys):
+    for key, suite, flags, deadline in cases(args.phase, keys, args.deck_profile):
         if args.suite and suite not in args.suite:
             continue
+        flags = ["--deck-profile", args.deck_profile, *flags]
         if args.max_memory_bytes is not None:
             flags = [*flags, "--max-memory-bytes", str(args.max_memory_bytes)]
         if args.resume and any(
@@ -590,7 +628,12 @@ def main():
         r = probe(
             binary, paths[key], key, suite, flags, prefix, min(deadline, args.timeout)
         )
+        if digest(binary) != sha or digest(deck) != receipt["deck_sha256"]:
+            raise ValueError("binary or deck changed")
         r["binary_sha256"] = sha
+        r["deck_profile"] = args.deck_profile
+        if r.get("deck") is not None and r["deck"] != json.loads(deck.read_text())["name"]:
+            raise ValueError("reported deck differs from the requested profile")
         r["log_prefix"] = str(prefix.relative_to(out))
         receipt[section].append(r)
         atomic(file, receipt)
