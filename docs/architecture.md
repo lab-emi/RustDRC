@@ -1,11 +1,11 @@
 ---
 title: RustDRC Architecture
-description: Five-crate pure-Rust DRC architecture covering scanline polygon booleans, strict PDK rule decks, clipped halo tiling, and process-order antenna connectivity.
+description: Five-crate Rust DRC architecture covering scanline polygon booleans, strict PDK rule decks, clipped halo tiling, and process-order antenna connectivity.
 ---
 
 # Architecture
 
-`RustDRC` is organized into five clean-room Rust crates (Rust 1.100+, edition 2024, Apache-2.0) reusing `RustLayout`'s exact-DBU layout ingestion (`rustlayout-core`, `rustlayout-gds`):
+`RustDRC` is organized into five Rust crates (Rust 1.100+, edition 2024, Apache-2.0) reusing `RustLayout`'s exact-DBU layout ingestion (`rustlayout-core`, `rustlayout-gds`):
 
 | Crate | Core Data Structures & Algorithms |
 | --- | --- |
