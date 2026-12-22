@@ -482,3 +482,82 @@ fn parallel_seam_trace_preserves_corner_turns_and_hole_ownership() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn interaction_pruning_preserves_holes_and_closed_contacts() {
+    // All candidates in the large hole pass the bounding-box test. Include
+    // extra holes to exercise the cached query edges, on both BVH widths.
+    for x in [0, 1 << 34] {
+        let ring = Shape::polygon(
+            BBox::new(x, 0, x + 1200, 1200).vertices().to_vec(),
+            [
+                BBox::new(x + 100, 100, x + 1100, 1100),
+                BBox::new(x + 10, 10, x + 20, 20),
+                BBox::new(x + 40, 40, x + 55, 55),
+                BBox::new(x + 60, 60, x + 75, 75),
+            ]
+            .map(|b| b.vertices().to_vec())
+            .into(),
+        )
+        .unwrap();
+        let source = Region::from_normalized(vec![ring.clone()]);
+        let inside: Vec<_> = (0..512)
+            .map(|i| {
+                let a = x + 150 + (i % 32) * 25;
+                let b = 150 + (i / 32) * 25;
+                rectangle(a, b, a + 10, b + 10)
+            })
+            .collect();
+        for candidate in [
+            rectangle(x + 101, 105, x + 130, 120),
+            rectangle(x + 100, 105, x + 130, 120),
+            rectangle(x + 1200, 1200, x + 1210, 1210),
+            polygon(&[[x + 100, 100], [x + 130, 105], [x + 120, 125]]),
+            rectangle(x + 30, 30, x + 35, 35),
+        ] {
+            let mut partners = inside.clone();
+            partners.push(candidate);
+            let expected = partners.iter().any(|s| ring.touches(s));
+            let mask = Region::from_normalized(partners);
+            assert_eq!(
+                source.interacting(&mask, LIMITS).unwrap().len(),
+                usize::from(expected)
+            );
+            let reverse = mask.interacting(&source, LIMITS).unwrap();
+            assert_eq!(
+                reverse.to_shapes(),
+                mask.iter().filter(|s| ring.touches(s)).collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_and_wide_stitch_preserve_identical_order_at_coordinate_limits() {
+    let edge = 1 << 30;
+    let mut pieces = Vec::new();
+    for x in [-edge, edge - 8] {
+        for y in (0..12288).step_by(6) {
+            pieces.push(rectangle(x, y, x + 2, y + 2));
+            pieces.push(rectangle(x + 2, y, x + 5, y + 2));
+            pieces.push(rectangle(x + 5, y + 2, x + 7, y + 4));
+        }
+    }
+    let stitch = |dx| {
+        let translate = |s: &Shape, offset| s.map(|p| p.translated(offset, 0)).unwrap();
+        let translated = pieces.iter().rev().map(|s| translate(s, dx)).collect();
+        Region::from_partition(
+            RegionBuilder::default(),
+            translated,
+            ResourceLimits::default(),
+        )
+        .unwrap()
+        .iter()
+        .map(|s| translate(&s, -dx))
+        .collect::<Vec<_>>()
+    };
+    let packed = stitch(0);
+    assert_eq!(packed.len(), 8192);
+    assert_eq!(packed, stitch(1));
+    assert_eq!(packed, stitch(-1));
+}

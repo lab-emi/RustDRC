@@ -285,9 +285,13 @@ pub(crate) fn selected_checks(
             let r = layers_ref.cached(name)?;
             extra = extra.saturating_add(r.index_reserve(spatial, edges));
             scratch.memory(extra)?;
-            if r.len() >= 32768 {
-                prepare.push((r, spatial, edges));
-            }
+            prepare.push((r, spatial, edges));
+        }
+        let remaining = scratch.after_reserving(extra)?;
+        // A lazy check also validates its own index reserve. If that could
+        // charge the same storage twice, finish even the small trees now.
+        if extra <= remaining.max_memory_bytes {
+            prepare.retain(|(r, ..)| r.len() >= 32768);
         }
         prepare.into_par_iter().for_each(|(r, spatial, edges)| {
             if spatial {
@@ -297,7 +301,7 @@ pub(crate) fn selected_checks(
                 PolygonIndex::prepare(&r);
             }
         });
-        scratch.after_reserving(extra)?
+        remaining
     } else {
         limits
     };

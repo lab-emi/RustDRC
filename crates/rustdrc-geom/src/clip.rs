@@ -72,8 +72,45 @@ impl Shape {
 /// has resolved the outgoing edge at every point contact.
 pub(crate) fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
     limits.memory_for(edges.len(), 256)?;
-    let mut events = Vec::new();
-    let mut keep = Vec::new();
+    // Two signed 31-bit DBU coordinates, an axis and a winding bit fit
+    // in one sortable word. Keep the wide path for the full DBU domain.
+    const BIAS: i64 = 1 << 30;
+    let fits = |p: Point| (-BIAS..BIAS).contains(&p.x) && (-BIAS..BIAS).contains(&p.y);
+    let keep = if edges.len() >= 32768 && edges.iter().all(|e| fits(e.start) && fits(e.end)) {
+        sweep(
+            edges,
+            |vertical, line, pos, start| {
+                (u64::from(vertical) << 63)
+                    | (((line + BIAS) as u64) << 32)
+                    | (((pos + BIAS) as u64) << 1)
+                    | u64::from(start)
+            },
+            |key| {
+                (
+                    key >> 63 != 0,
+                    ((key >> 32) & 0x7fff_ffff) as i64 - BIAS,
+                    ((key >> 1) & 0x7fff_ffff) as i64 - BIAS,
+                    key & 1 != 0,
+                )
+            },
+        )
+    } else {
+        sweep(
+            edges,
+            |axis, line, pos, start| (axis, line, pos, start),
+            |event| event,
+        )
+    };
+    trace(keep, limits)
+}
+
+fn sweep<T: Ord + Copy + Send>(
+    edges: Vec<Edge>,
+    pack: impl Fn(bool, i64, i64, bool) -> T,
+    unpack: impl Fn(T) -> (bool, i64, i64, bool),
+) -> Vec<Edge> {
+    let mut events = Vec::with_capacity(edges.len() * 2);
+    let mut keep = Vec::with_capacity(edges.len());
     for e in edges {
         let (vertical, line, a, b) = if e.vertical() {
             (true, e.start.x, e.start.y, e.end.y)
@@ -83,16 +120,20 @@ pub(crate) fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec
             keep.push(e);
             continue;
         };
-        events.push((vertical, line, a, 1i64));
-        events.push((vertical, line, b, -1));
+        events.push(pack(vertical, line, a, true));
+        events.push(pack(vertical, line, b, false));
     }
     if events.len() >= 32768 {
         events.par_sort_unstable();
     } else {
         events.sort_unstable();
     }
-    for line in events.chunk_by(|a, b| a.0 == b.0 && a.1 == b.1) {
-        let (vertical, k, mut last, _) = line[0];
+    for line in events.chunk_by(|&a, &b| {
+        let (ax, x, ..) = unpack(a);
+        let (ay, y, ..) = unpack(b);
+        ax == ay && x == y
+    }) {
+        let (vertical, k, mut last, _) = unpack(line[0]);
         let point = |s| {
             if vertical {
                 Point::new(k, s)
@@ -100,8 +141,9 @@ pub(crate) fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec
                 Point::new(s, k)
             }
         };
-        let mut winding = 0;
-        for &(_, _, v, delta) in line {
+        let mut winding = 0i64;
+        for &event in line {
+            let (_, _, v, start) = unpack(event);
             if v != last && winding != 0 {
                 let (a, b) = (point(last), point(v));
                 keep.push(if winding > 0 {
@@ -111,11 +153,10 @@ pub(crate) fn join_edges(edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec
                 });
             }
             last = v;
-            winding += delta;
+            winding += if start { 1 } else { -1 };
         }
     }
-    drop(events);
-    trace(keep, limits)
+    keep
 }
 
 impl Region {

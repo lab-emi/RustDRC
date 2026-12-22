@@ -466,3 +466,70 @@ fn hierarchical_grid_matches_flat_for_d4_residues_and_odd_pitches() {
     assert!(!flat.is_empty());
     assert_eq!(check(false), flat);
 }
+
+#[test]
+fn restored_contact_ring_and_shared_vias_match_flat_under_a_tight_budget() {
+    let dir = support::workspace_temp();
+    let path = dir.path().join("restored.gds");
+    let mut shapes = vec![
+        rect((6, 0), 0, 0, 40000, 160),
+        rect((6, 0), 0, 39840, 40000, 40000),
+        rect((6, 0), 0, 160, 160, 39840),
+        rect((6, 0), 39840, 160, 40000, 39840),
+        // The large restored ring has no poly contact. A second cut touches
+        // poly exactly on the seam. The two small vias share a metal mask.
+        rect((6, 0), 9920, 5000, 10080, 5160),
+        rect((5, 0), 10080, 5000, 10400, 5160),
+        rect((19, 0), 19900, 8200, 20100, 8400),
+        rect((29, 0), 29900, 8200, 30100, 8400),
+        rect((10, 0), 19900, 8200, 30100, 8400),
+    ];
+    // Force numerous irrelevant candidates into the hole of the ring.
+    for i in 1..40 {
+        for j in 1..40 {
+            if j != 5 {
+                shapes.push(rect(
+                    (5, 0),
+                    i * 1000 - 100,
+                    j * 1000 - 100,
+                    i * 1000 + 100,
+                    j * 1000 + 100,
+                ));
+            }
+        }
+    }
+    let mut gds = Gds::new();
+    gds.cell("TOP", &shapes);
+    gds.end_cell();
+    gds.write(&path);
+    for profile in ["standard", "maximal"] {
+        let (exit, flat, _) =
+            support::native(&path, PDK, "main", &["--deck-profile", profile, "--flat"]);
+        assert_eq!(exit, 1, "{flat}");
+        assert_eq!(flat["rule_counts"]["Cnt.d"], 1);
+        for threads in ["1", "4", "12"] {
+            let (exit, tiled, _) = support::native(
+                &path,
+                PDK,
+                "main",
+                &[
+                    "--deck-profile",
+                    profile,
+                    "--threads",
+                    threads,
+                    "--tile-dbu",
+                    "10000",
+                    "--max-memory-bytes",
+                    "8388608",
+                    "--timing",
+                ],
+            );
+            assert_eq!(exit, 1, "{tiled}");
+            assert!(tiled["timing"]["stages"]["main_cut_index_ms"].is_number());
+            assert_eq!(
+                tiled["violations"], flat["violations"],
+                "{profile} {threads}T"
+            );
+        }
+    }
+}

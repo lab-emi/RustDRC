@@ -314,21 +314,26 @@ impl Region {
             .into_par_iter()
             .map(|i| {
                 let bbox = a.bounds(i);
-                let mut query = None;
-                index.any(bbox, |j| {
-                    if let Some(r) = b.rect(j) {
-                        if a.rect(i).is_some() || r.contains(bbox) {
-                            return true;
-                        }
-                        return a.shape(i).touches(&Shape::from_valid_rect(r));
-                    }
-                    let target = polys.get(j).expect("polygon");
-                    if target.contains_box(bbox) {
-                        return true;
-                    }
-                    let s = query.get_or_insert_with(|| a.shape(i));
-                    target.touches(&IndexedShape::new(s))
-                })
+                let Some(p) = a.polygon_index(i) else {
+                    return index.any(bbox, |j| {
+                        polys.get(j).is_none_or(|target| target.touches_rect(bbox))
+                    });
+                };
+                // A single ring can surround millions of partners without
+                // touching any. Reuse its edge tree across candidates and
+                // prune whole BVH nodes in holes. Closed boxes preserve
+                // both edge and corner contacts.
+                let source = &a.polygons()[p];
+                let indexed = std::cell::OnceCell::new();
+                let query = || indexed.get_or_init(|| IndexedShape::new(source));
+                index.any_filtered(
+                    bbox,
+                    |node| !bbox.contains(node) || query().touches_rect(node),
+                    |j| match polys.get(j) {
+                        None => query().touches_rect(b.bounds(j)),
+                        Some(target) => target.contains_box(bbox) || target.touches(query()),
+                    },
+                )
             })
             .collect();
         if keep.iter().all(|v| *v) {
@@ -1051,6 +1056,34 @@ fn lattice_point(p: &QPoint) -> Result<Point> {
     ))
 }
 
+// Bound the binary search for each successor to one X bucket. This is
+// the same lower bound as searching all edges, including at a point contact.
+fn successor_offsets(edges: &[Edge]) -> Vec<usize> {
+    let origin = edges[0].start.x;
+    let span = edges[edges.len() - 1].start.x - origin;
+    // At most one offset per 32 edges and at most 64K buckets.
+    let buckets = (edges.len() / 32).min(1 << 16);
+    let shift = ((span as u64) / buckets as u64)
+        .checked_ilog2()
+        .map_or(0, |n| n + 1);
+    let bucket = |x: i64| ((x - origin).max(0) >> shift) as usize;
+    let last = bucket(origin + span);
+    let mut offsets = Vec::with_capacity(last + 2);
+    for i in 0..=last {
+        let start = origin + ((i as i64) << shift);
+        offsets.push(edges.partition_point(|e| e.start.x < start));
+    }
+    offsets.push(edges.len());
+    edges
+        .par_iter()
+        .map(|edge| {
+            let i = bucket(edge.end.x).min(last);
+            let lo = offsets[i];
+            lo + edges[lo..offsets[i + 1]].partition_point(|e| e.start < edge.end)
+        })
+        .collect()
+}
+
 pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<Shape>> {
     limits.memory_for(edges.len(), 240)?;
     // Find outgoing edge runs independently. Which way to turn at a point
@@ -1063,8 +1096,8 @@ pub(crate) fn trace(mut edges: Vec<Edge>, limits: ResourceLimits) -> Result<Vec<
     }
     let first = |edge: &Edge| edges.partition_point(|e| e.start < edge.end);
     let links: Option<Vec<usize>> = (large
-        && limits.max_memory_bytes / (240 + size_of::<usize>()) >= edges.len())
-    .then(|| edges.par_iter().map(first).collect());
+        && limits.max_memory_bytes / (240 + size_of::<usize>() + 1) >= edges.len())
+    .then(|| successor_offsets(&edges));
     let mut used = vec![false; edges.len()];
     let mut shells = Vec::new();
     let mut holes = Vec::new();

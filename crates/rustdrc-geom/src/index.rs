@@ -124,10 +124,22 @@ impl SpatialIndex {
     }
 
     #[inline]
-    pub fn any(&self, query: BBox, mut predicate: impl FnMut(usize) -> bool) -> bool {
+    pub fn any(&self, query: BBox, predicate: impl FnMut(usize) -> bool) -> bool {
+        self.any_filtered(query, |_| true, predicate)
+    }
+
+    /// Reject an entire subtree only if its closed bounds cannot contain
+    /// any hit. Leaves still use the caller's exact per-item predicate.
+    #[inline]
+    pub(crate) fn any_filtered(
+        &self,
+        query: BBox,
+        overlaps: impl Fn(BBox) -> bool,
+        mut predicate: impl FnMut(usize) -> bool,
+    ) -> bool {
         match &self.0 {
-            Storage::Compact(t) => t.any(query, &mut |i| predicate(i as usize)),
-            Storage::Wide(t) => t.any(query, &mut predicate),
+            Storage::Compact(t) => t.any(query, &overlaps, &mut |i| predicate(i as usize)),
+            Storage::Wide(t) => t.any(query, &overlaps, &mut predicate),
         }
     }
 
@@ -184,8 +196,13 @@ impl<B: Bounds, I: Copy + Ord + Send + Sync> Tree<B, I> {
         }
     }
 
-    fn any(&self, q: BBox, f: &mut impl FnMut(I) -> bool) -> bool {
-        !self.nodes.is_empty() && Self::search(&self.nodes, &self.items, q, f)
+    fn any(
+        &self,
+        q: BBox,
+        overlaps: &impl Fn(BBox) -> bool,
+        f: &mut impl FnMut(I) -> bool,
+    ) -> bool {
+        !self.nodes.is_empty() && Self::search(&self.nodes, &self.items, q, overlaps, f)
     }
     fn first_vertical(&self, x: i64, y: i64) -> Option<I> {
         if self.nodes.is_empty() {
@@ -236,8 +253,14 @@ impl<B: Bounds, I: Copy + Ord + Send + Sync> Tree<B, I> {
         Self::count(l, a, w) + Self::count(r, b, w)
     }
 
-    fn search(nodes: &[B], items: &[(B, I)], q: BBox, f: &mut impl FnMut(I) -> bool) -> bool {
-        if !nodes[0].intersects(q) {
+    fn search(
+        nodes: &[B],
+        items: &[(B, I)],
+        q: BBox,
+        overlaps: &impl Fn(BBox) -> bool,
+        f: &mut impl FnMut(I) -> bool,
+    ) -> bool {
+        if !nodes[0].intersects(q) || !overlaps(nodes[0].full()) {
             return false;
         }
         if nodes.len() == 1 {
@@ -245,7 +268,7 @@ impl<B: Bounds, I: Copy + Ord + Send + Sync> Tree<B, I> {
         }
         let (l, r) = nodes[1..].split_at(nodes.len() / 2);
         let (a, b) = items.split_at(items.len() / 2);
-        Self::search(l, a, q, f) || Self::search(r, b, q, f)
+        Self::search(l, a, q, overlaps, f) || Self::search(r, b, q, overlaps, f)
     }
 }
 

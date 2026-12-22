@@ -20,6 +20,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
+mod replay;
+
 fn strict(w: BBox, b: BBox) -> bool {
     w.min.x < b.min.x && w.min.y < b.min.y && w.max.x > b.max.x && w.max.y > b.max.y
 }
@@ -916,80 +918,6 @@ fn stitch<'a>(
     Ok(())
 }
 
-/// Replay only restored cuts. Independent plans with disjoint partner masks
-/// can derive and query in parallel without racing shared OnceLock builders.
-fn replay_cuts<'a>(
-    layout: &Layout,
-    deck: &Deck,
-    plans: &BTreeMap<&'a str, Cuts<'a>>,
-    boundary: &mut Layers<'_>,
-    found: &mut Vec<RuleFinding>,
-    limits: ResourceLimits,
-) -> Result<()> {
-    let _timer = layout.profile.stage("main_cut_replay_ms");
-    let mut pending: Vec<_> = plans.iter().collect();
-    while !pending.is_empty() {
-        let mut masks = BTreeSet::new();
-        let mut wave = Vec::new();
-        let scratch = limits.after_reserving(boundary.retained_bytes() + found.len() * 512)?;
-        let width = (scratch.max_memory_bytes / (2 << 30))
-            .clamp(1, 4)
-            .min(rayon::current_num_threads());
-        pending.retain(|&(&name, plan)| {
-            if wave.len() >= width || masks.contains(name) || !masks.is_disjoint(&plan.masks) {
-                return true;
-            }
-            masks.extend(&plan.masks);
-            masks.insert(name);
-            wave.push((name, plan));
-            false
-        });
-        let per_task = scratch.max_memory_bytes / wave.len();
-        let batches = wave
-            .into_par_iter()
-            .map(|(name, plan)| {
-                let raw = boundary.cached(name)?;
-                let first = boundary.ends(name).last().copied().unwrap_or_default();
-                if first == raw.len() {
-                    return Ok(Vec::new());
-                }
-                let empty = BTreeMap::new();
-                // The input masks are shared and already charged above. Layers
-                // also charges them locally, so add back only those borrowed bytes.
-                let mut borrowed = 0;
-                for &mask in &plan.masks {
-                    borrowed += boundary.cached(mask)?.bytes();
-                }
-                let task = ResourceLimits {
-                    max_memory_bytes: per_task + borrowed,
-                    ..limits
-                };
-                let mut group =
-                    Layers::new(deck, &empty, layout.units, task).with_profile(&layout.profile);
-                group.set(name, raw.select(|i| i >= first))?;
-                for &mask in &plan.masks {
-                    group.set(mask, boundary.cached(mask)?.as_ref().clone())?;
-                }
-                for &i in &plan.rules {
-                    for layer in deck.rules[i].check.layers() {
-                        group.get(layer)?;
-                    }
-                }
-                run(&group, layout, &plan.rules, Suite::Main, task)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for items in batches {
-            extend_findings(found, items, limits)?;
-        }
-        for name in masks {
-            if !pending.iter().any(|(_, p)| p.masks.contains(name)) {
-                boundary.release_indices(name);
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Group unary and pair checks by their first layer. Keep related width,
 /// spacing and notch queries together and retire each tree at last use.
 fn replay_local(
@@ -1241,7 +1169,8 @@ fn tile_group(
             limits.after_reserving(found.len() * 512)?,
         )?;
         drop(timer);
-        replay_cuts(layout, deck, &plans, &mut boundary, &mut found, limits)?;
+        let warm = replay::replay_cuts(layout, &plans, &mut boundary, &mut found, limits)?;
+        replay::reuse_partners(layout, warm, &mut local, &mut boundary, &mut found, limits)?;
         for name in classify {
             boundary.get(name)?;
         }
