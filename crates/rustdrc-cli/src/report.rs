@@ -174,6 +174,7 @@ impl Artifacts<'_> {
                         }
                     })
                     .collect(),
+                frames: Vec::new(),
             };
             overlay
                 .validate(&caps)

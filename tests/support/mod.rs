@@ -56,26 +56,46 @@ pub fn report(output: Output) -> (u8, Value) {
     (u8::try_from(code).unwrap(), report)
 }
 
-pub fn env_path(var: &str, default: &str) -> PathBuf {
-    std::env::var_os(var).map_or_else(|| PathBuf::from(default), PathBuf::from)
-}
-
+/// The installed PDK: the root named by its environment variable, or the pinned copy in `~/pdks`.
 pub fn pdk_root(pdk: Pdk) -> PathBuf {
     let (var, path) = match pdk {
         Pdk::IhpSg13g2 => (
             "RUSTDRC_IHP_PDK",
-            "/Users/cgao/pdks/ihp-open-pdk/0fb193056ce47b8dcc2d6634037123ff14fc49e5e65948bd024a630380e08842/root/ihp-sg13g2",
+            "ihp-open-pdk/0fb193056ce47b8dcc2d6634037123ff14fc49e5e65948bd024a630380e08842/root/ihp-sg13g2",
         ),
         Pdk::Sky130A => (
             "RUSTDRC_SKY_PDK",
-            "/Users/cgao/pdks/sky130/3f30905e77ada11356a5098441448049bb2084ef83d9dcb23642006b5acd1ec2/root/ciel/sky130/versions/e7a6777d157a9d94c7ac757457b9e4309e9e9000/sky130A",
+            "sky130/3f30905e77ada11356a5098441448049bb2084ef83d9dcb23642006b5acd1ec2/root/ciel/sky130/versions/e7a6777d157a9d94c7ac757457b9e4309e9e9000/sky130A",
         ),
         Pdk::Gf180mcuD => (
             "RUSTDRC_GF_PDK",
-            "/Users/cgao/pdks/gf180mcu/ed7228f6a47790ce8d9f717d59513a0ae86a2c4e5d35bf605875e4b799dc0c09/root/share/pdk/gf180mcuD",
+            "gf180mcu/ed7228f6a47790ce8d9f717d59513a0ae86a2c4e5d35bf605875e4b799dc0c09/root/share/pdk/gf180mcuD",
         ),
     };
-    env_path(var, path)
+    let root = std::env::var_os(var).map_or_else(|| home("pdks").join(path), PathBuf::from);
+    assert!(
+        root.is_dir(),
+        "no {} PDK at {}; set {var}",
+        pdk.name(),
+        root.display()
+    );
+    root
+}
+
+fn home(folder: &str) -> PathBuf {
+    let home = std::env::var_os("HOME").expect("HOME locates the PDKs and tools of this host");
+    PathBuf::from(home).join(folder)
+}
+
+/// The program named by the environment variable, or the one in `~/bin`, or the one on `PATH`.
+fn tool(var: &str, name: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(
+        || {
+            let local = home("bin").join(name);
+            if local.is_file() { local } else { name.into() }
+        },
+        PathBuf::from,
+    )
 }
 
 pub fn stdcell(pdk: Pdk) -> (PathBuf, &'static str) {
@@ -94,10 +114,10 @@ pub fn stdcell(pdk: Pdk) -> (PathBuf, &'static str) {
 }
 
 pub fn klayout() -> PathBuf {
-    env_path("RUSTDRC_KLAYOUT", "/Users/cgao/bin/klayout")
+    tool("RUSTDRC_KLAYOUT", "klayout")
 }
 pub fn magic() -> PathBuf {
-    env_path("RUSTDRC_MAGIC", "/Users/cgao/bin/magic")
+    tool("RUSTDRC_MAGIC", "magic")
 }
 
 pub fn successful(command: &mut Command) -> String {
