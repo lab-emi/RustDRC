@@ -32,7 +32,7 @@ rustdrc-geom = { path = "crates/rustdrc-geom" }
 rustdrc-rules = { path = "crates/rustdrc-rules" }
 rustdrc-hier = { path = "crates/rustdrc-hier" }
 rustdrc-antenna = { path = "crates/rustdrc-antenna" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "66f2a72f422b8f8d5ed8f8e33e73bf9a2988b77e", features = ["metal"] }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "f971fb6ac93632764285c3dcee9e75edd0970cd7", features = ["metal"] }
 
 [profile.release]
 debug = "line-tables-only"

@@ -1,0 +1,15 @@
+version = 1
+
+# The deck annotation covers project definitions. Check upstream rule mappings separately.
+[[annotations]]
+path = [
+    ".gitignore", ".github/workflows/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+    "README.md", "NOTICE", "THIRD_PARTY_NOTICES.md", "crates/**/Cargo.toml", "crates/**/*.rs",
+    "docs/**/*.md", "docs/assets/*.svg", "docs/assets/*.gif", "docs/mkdocs.yml", "tests/**/*.rs",
+    "benchmarks/*.py", "benchmarks/README.md", "benchmarks/ihp_tapeouts.json",
+    "benchmarks/p21-history.json", "fixtures/pdk/ihp-sg13g2-maximal-drc-deck.json",
+    "third-party/deck-rules.csv", "third-party/layouts.md",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustEDA contributors"
+SPDX-License-Identifier = "Apache-2.0"
